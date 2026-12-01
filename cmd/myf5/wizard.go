@@ -1407,7 +1407,7 @@ func runStep4Contact(reader *bufio.Reader, out io.Writer, opts *CaseWizardOption
 					methodDef = ""
 				}
 			}
-			opts.ContactMethod, err = promptNavField(reader, out, wizardContactMethodHint(schema), methodDef)
+			opts.ContactMethod, err = promptRequiredNavField(reader, out, wizardContactMethodHint(schema), methodDef)
 			if errors.Is(err, ErrWizardBack) {
 				field = 1 // go back to Email
 				continue
@@ -1425,7 +1425,7 @@ func runStep4Contact(reader *bufio.Reader, out io.Writer, opts *CaseWizardOption
 					tzDef = schema.MatchSystemTimeZone(time.Now())
 				}
 			}
-			opts.Timezone, err = promptNavField(reader, out, "Timezone", tzDef)
+			opts.Timezone, err = promptRequiredNavField(reader, out, "Timezone", tzDef)
 			if errors.Is(err, ErrWizardBack) {
 				field = 2 // go back to Contact Method
 				continue

@@ -512,11 +512,11 @@ func TestRunCaseWizard_LiveAuthPromptSSHKeyAndNoInvalidPlatformDefault(t *testin
 		"Observed pool member toggle", // Description
 		"ops@example.com",             // Step 4: Email
 		"",                            // Contact Method (Email)
-		"",                            // Timezone (matched from schema)
-		"",                            // Hostname (default)
-		"",                            // Ticket Ref
-		"d",                           // Step 5: Dry Run
-		"n",                           // Do not submit
+		"(GMT -5:00) EST - Eastern Standard Time", // Timezone (explicit schema value — host-TZ independent)
+		"",  // Hostname (default)
+		"",  // Ticket Ref
+		"d", // Step 5: Dry Run
+		"n", // Do not submit
 	}
 
 	var out bytes.Buffer
@@ -576,11 +576,11 @@ func TestRunCaseWizard_LiveF5OSPasswordAutoDetect(t *testing.T) {
 		"Fan module speed warning", // Description
 		"netops@example.com",       // Email
 		"",                         // Contact Method
-		"",                         // Timezone
-		"",                         // Hostname (newPartition)
-		"",                         // Ticket Ref
-		"d",                        // Dry Run
-		"n",                        // Exit
+		"(GMT -5:00) EST - Eastern Standard Time", // Timezone (explicit schema value — host-TZ independent)
+		"",  // Hostname (newPartition)
+		"",  // Ticket Ref
+		"d", // Dry Run
+		"n", // Exit
 	}
 
 	var out bytes.Buffer
