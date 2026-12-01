@@ -15,8 +15,8 @@ import (
 )
 
 func TestVersion(t *testing.T) {
-	if Version != "1.1.0" {
-		t.Errorf("expected Version to be '1.1.0', got %s", Version)
+	if Version != "1.2.0" {
+		t.Errorf("expected Version to be '1.2.0', got %s", Version)
 	}
 }
 
@@ -25,7 +25,7 @@ func TestVersion(t *testing.T) {
 // prints usage, or is on the short list that inspects the flag itself.
 func TestNormalizeHelpArgs(t *testing.T) {
 	// Commands whose handlers print usage when called with no arguments.
-	blanked := []string{"downloads", "cases", "ihealth", "bigip", "bigiq", "push", "pull", "geoip"}
+	blanked := []string{"downloads", "cases", "ihealth", "bigip", "bigiq", "f5os", "push", "pull", "geoip"}
 	for _, cmd := range blanked {
 		for _, flag := range []string{"--help", "-h", "help"} {
 			if got := normalizeHelpArgs(cmd, []string{flag}); got != nil {

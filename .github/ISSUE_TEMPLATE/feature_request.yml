@@ -36,4 +36,4 @@ body:
     id: f5_context
     attributes:
       label: F5 Ecosystem Context
-      description: Relevant TMOS versions, Cloud API endpoints, or automation frameworks (e.g. Ansible, Terraform).
+      description: Relevant BIG-IP TMOS, BIG-IQ, or F5OS (rSeries / VELOS) versions, Cloud API endpoints, or automation frameworks (e.g. Ansible, Terraform).

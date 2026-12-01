@@ -1042,7 +1042,7 @@ func runStep1AutoDetectionWithSchema(ctx context.Context, reader *bufio.Reader, 
 			var keyPath, knownHosts, tlsPin, caCert, method string
 			if authChoice == "2" {
 				method = "ssh"
-				defKey := os.Getenv("BIGIP_KEY")
+				defKey := os.Getenv("BIGIP_SSH_KEY")
 				if isF5OS {
 					defKey = os.Getenv("F5OS_KEY")
 				}

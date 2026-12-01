@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/signal"
 	"path"
@@ -32,7 +31,7 @@ import (
 )
 
 // Version is the CLI release version, overridden during release builds via -ldflags "-X main.Version=<tag>".
-var Version = "1.1.0"
+var Version = "1.2.0"
 
 const (
 	proxySetNote   = "Note: this only affects the current myf5 process (for example, an interactive session). For other commands, set MYF5_PROXY or pass --proxy <url> each time."
@@ -330,7 +329,7 @@ USAGE:
     myf5 push <host> <file> [options]
 
 OPTIONS:
-    --target <type>         Target appliance type: bigip or bigiq (default: bigip)
+    --target <type>         Target appliance type: auto, bigip, or bigiq (default: auto)
     --dest <path>           Remote destination directory (default: /shared/images)
     --apply-geoip           Post-upload: automatically extract and apply GeoIP RPMs to TMM (BIG-IP only)
     --keep-extracted        Retain extracted GeoIP files on appliance (default: cleaned up)
@@ -351,7 +350,7 @@ USAGE:
 
 OPTIONS:
     -o <path>               Local output destination (default: OS Downloads directory)
-    --target <type>         Target appliance type: bigip or bigiq (default: bigip)
+    --target <type>         Target appliance type: auto, bigip, or bigiq (default: auto)
     --method <method>       auto, icontrol, or scp (default: auto)
     --user <username>       Appliance user (default: admin)
     --port <port>           Port override
@@ -420,19 +419,6 @@ func handleProxyCommand(args []string) {
 	}
 	fmt.Printf("Global proxy set to %s\n", client.RedactProxyURL(args[0]))
 	fmt.Println(proxySetNote)
-}
-
-func printDoctorUsage() {
-	fmt.Print(`myf5 doctor - Verify credentials, proxy egress, DNS, and firewall egress
-
-USAGE:
-    myf5 doctor [--proxy <url>]
-
-Runs a read-only diagnostic: audits ~/.f5api_credentials permissions and
-environment variables, audits configured proxy egress, resolves the MyF5
-API hostnames, and checks outbound HTTPS reachability (directly or via proxy).
-Takes no arguments and changes nothing.
-`)
 }
 
 func printUsage() {
@@ -3634,108 +3620,5 @@ func executeDownloadFromApplianceWithKnownHosts(
 		bar.Finish(fmt.Sprintf("File successfully downloaded from %s (%s) to %s", targetKind, strings.ToUpper(string(methodUsed)), savedPath))
 	} else {
 		fmt.Printf("File successfully downloaded from %s (%s) to %s\n", targetKind, strings.ToUpper(string(methodUsed)), savedPath)
-	}
-}
-
-// ----------------------------------------------------------------------------
-// Doctor Command
-// ----------------------------------------------------------------------------
-
-func handleDoctor(ctx context.Context, args []string) {
-	// doctor takes no arguments and runs on a bare invocation, so a help
-	// request cannot be inferred from an empty argument list the way it is for
-	// the other commands. Without this, `doctor --help` performed a live
-	// credential and network audit instead of describing itself.
-	for _, a := range args {
-		if isHelpFlag(a) {
-			printDoctorUsage()
-			return
-		}
-	}
-
-	fmt.Println("=== myf5 System Doctor & Security Audit ===")
-	fmt.Printf("Timestamp: %s\n\n", time.Now().Format(time.RFC3339))
-
-	hasError := false
-
-	// 1. Audit Credentials
-	fmt.Println("1. Credential Security Audit:")
-	creds, err := auth.ResolveCredentials("default")
-	if err != nil {
-		fmt.Printf("   [FAIL] Credentials: %v\n", err)
-		hasError = true
-	} else {
-		defer creds.Zero()
-		fmt.Printf("   [PASS] Found Client ID:     %s\n", creds.ClientID)
-		fmt.Println("   [PASS] Found Client Secret: [REDACTED] (Zero CLI Exposure)")
-	}
-
-	// 2. Outbound Proxy Configuration
-	fmt.Println("\n2. Outbound Proxy Configuration:")
-	activeProxy := client.GetGlobalProxy()
-	if activeProxy == nil {
-		activeProxy = client.ResolveEnvProxy()
-	}
-	if activeProxy != nil {
-		fmt.Printf("   [INFO] Active Egress Proxy:  %s\n", client.RedactProxyURL(activeProxy.String()))
-		noProxy := os.Getenv("NO_PROXY")
-		if noProxy == "" {
-			noProxy = os.Getenv("no_proxy")
-		}
-		if noProxy != "" {
-			fmt.Printf("   [INFO] Active NO_PROXY:      %s\n", noProxy)
-		}
-	} else {
-		fmt.Println("   [INFO] Active Egress Proxy:  Direct (none configured)")
-	}
-
-	// 3. DNS & Egress Reachability
-	// We audit connectivity to all production cloud services across authentication,
-	// software downloads, case management, diagnostic analysis, and telemetry.
-	endpoints := []struct {
-		name string
-		fqdn string
-		port int
-	}{
-		{"F5 Identity (Auth0)", "idp.identity.f5.com", 443},
-		{"F5 Identity (Okta)", "identity.account.f5.com", 443},
-		{"MyF5 Downloads API", "api.software.downloads.f5.com", 443},
-		{"MyF5 Support API", "support.apis.f5.com", 443},
-		{"iHealth Primary API", "ihealth-api.f5.com", 443},
-		{"iHealth Upload API", "ihealth2-api.f5.com", 443},
-		{"Callhome Service", "callhome.f5.com", 443},
-		{"F5 Cloud Gateway", "api.f5.com", 443},
-	}
-
-	fmt.Println("\n3. Network Egress & DNS Connectivity Audit (TCP 443):")
-	for _, ep := range endpoints {
-		if ctx.Err() != nil {
-			fmt.Fprintln(os.Stderr, "\n[CANCELLED] Doctor audit aborted by user.")
-			exitFunc(130)
-			return
-		}
-
-		target := net.JoinHostPort(ep.fqdn, strconv.Itoa(ep.port))
-		dialCtx, dialCancel := context.WithTimeout(ctx, 4*time.Second)
-		conn, err := client.DialProxy(dialCtx, "tcp", target, nil)
-		dialCancel()
-
-		viaMsg := ""
-		if activeProxy != nil && !client.ShouldBypassProxy(target, os.Getenv("NO_PROXY")) && !client.ShouldBypassProxy(target, os.Getenv("no_proxy")) {
-			viaMsg = " (via proxy)"
-		}
-
-		if err != nil {
-			fmt.Printf("   [FAIL] %-25s (%s%s): %v\n", ep.name, ep.fqdn, viaMsg, err)
-			hasError = true
-		} else {
-			conn.Close()
-			fmt.Printf("   [PASS] %-25s (%s%s): Reachable\n", ep.name, ep.fqdn, viaMsg)
-		}
-	}
-
-	fmt.Println("\nDoctor audit complete.")
-	if hasError {
-		exitFunc(1)
 	}
 }

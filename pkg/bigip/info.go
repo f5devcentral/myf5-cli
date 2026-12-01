@@ -93,9 +93,6 @@ func (s *SystemInfo) PopulateCaseAttributes() {
 	}
 	isBigIQ := s.IsBIGIQ()
 	family := "BIG-IP"
-	if isBigIQ {
-		family = "BIG-IQ"
-	}
 
 	attrs := map[string]string{
 		"productFamily": family,
@@ -106,7 +103,7 @@ func (s *SystemInfo) PopulateCaseAttributes() {
 
 	product := "BIG-IP"
 	if isBigIQ {
-		product = "BIG-IQ Centralized Management"
+		product = "BIG-IQ"
 	} else if len(s.ProvisionedModules) > 0 {
 		var active []string
 		for mod, level := range s.ProvisionedModules {

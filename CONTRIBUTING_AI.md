@@ -37,3 +37,20 @@ When modifying or extending API client paths, always verify request routes and r
 
 MyF5 Cloud API endpoints enforce a rate limit of approximately **10 requests per minute**. Exceeding the threshold returns HTTP `429 Too Many Requests`. Space out automated diagnostic queries and rely on the built-in client backoff logic.
 
+## Match CI Before Pushing
+
+CI runs `go test -race` on Linux, macOS, and Windows. Before any commit or push, all of these must pass:
+- `gofmt -l .` prints nothing, and `go vet ./...` is clean
+- `GOOS=windows go vet ./...` and `GOOS=linux go vet ./...` are clean
+- `go test -race ./...` passes
+- `make lint` is clean
+
+Keep Unix-only code and tests behind build tags or `_unix` files. Never weaken a test to get green. Don't create releases or tags, or force-push, unless asked.
+
+## Security & F5 Appliance Invariants
+
+- **Zero-Secret CLI Policy:** Never accept credentials or secrets on the command line.
+- **Strict Defaults on F5OS:** `myf5 f5os` defaults to strict TLS verification (`--tls-pin`, `--ca-cert`, `MYF5_CA_BUNDLE`) and strict SSH `known_hosts` verification. Do not relax these defaults.
+- **Bug & Feature Templates:** Direct bug reports and enhancement proposals to the structured GitHub issue templates under `.github/ISSUE_TEMPLATE/`.
+
+

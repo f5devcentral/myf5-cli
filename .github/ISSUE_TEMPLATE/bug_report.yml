@@ -25,7 +25,7 @@ body:
       label: Steps To Reproduce
       description: Steps to reproduce the behavior.
       placeholder: |
-        1. Run './bin/myf5 downloads ...'
+        1. Run 'myf5 downloads ...'
         2. Set environment variable ...
         3. See error ...
     validations:
@@ -47,6 +47,25 @@ body:
       render: shell
 
   - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      description: Select the functional area where the issue occurs.
+      options:
+        - Authentication & Credentials (~/.f5api_credentials, OAuth2, doctor --configure)
+        - Software Downloads & GeoDB (myf5 downloads, geoip)
+        - iHealth Diagnostics (myf5 ihealth)
+        - Support Cases & Case Wizard (myf5 cases, myf5 wizard)
+        - BIG-IP TMOS Appliances (myf5 bigip)
+        - BIG-IQ Appliances (myf5 bigiq)
+        - F5OS Systems (myf5 f5os - rSeries / VELOS)
+        - Diagnostic Doctor & Proxy (myf5 doctor, myf5 proxy)
+        - Interactive Terminal UI (myf5 interactive / myf5 i)
+        - CLI Core / Installation / Other
+    validations:
+      required: true
+
+  - type: dropdown
     id: os
     attributes:
       label: Operating System
@@ -56,6 +75,7 @@ body:
         - Linux (x86_64 amd64)
         - Linux (ARM64)
         - Windows (x86_64)
+        - Windows (ARM64)
         - Other
     validations:
       required: true
@@ -65,6 +85,6 @@ body:
     attributes:
       label: myf5 Version / Commit
       description: Output of `myf5 version` or git commit SHA.
-      placeholder: "v1.0.0 (Go 1.27.1)"
+      placeholder: "myf5-cli version 1.2.0 (Go 1.26.0 / darwin-arm64)"
     validations:
       required: true

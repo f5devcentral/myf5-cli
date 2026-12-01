@@ -38,11 +38,12 @@ func startInteractive() {
 		return
 	}
 
-	fmt.Println(`========================================================================
-  myf5 Interactive Shell (v1.1.0)
+	fmt.Printf(`========================================================================
+  myf5 Interactive Shell (v%s)
   Type 'help' for available commands, 'exit' or Ctrl-D to quit.
   Press TAB to autocomplete commands, subcommands, and flags.
-========================================================================`)
+========================================================================
+`, Version)
 
 	// Intercept exitFunc so commands do not kill the interactive shell
 	prevExit := exitFunc
@@ -288,7 +289,7 @@ func completeLine(line string, pos int) (string, int, bool) {
 		case "proxy":
 			candidates = []string{"show", "set", "clear", "--help"}
 		case "doctor":
-			candidates = []string{"--proxy", "--help"}
+			candidates = []string{"--configure", "--init", "--profile", "--no-prompt", "--proxy", "--help"}
 		case "wizard", "interactive", "version", "help", "clear", "exit", "quit":
 			candidates = []string{"--help"}
 		}
