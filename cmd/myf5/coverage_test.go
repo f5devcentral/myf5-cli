@@ -15,7 +15,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/term"
@@ -112,6 +114,21 @@ func TestUsagePrinters(t *testing.T) {
 	}
 }
 
+func TestVersionStringReflectsRuntime(t *testing.T) {
+	v := versionString()
+	if !strings.Contains(v, Version) {
+		t.Errorf("versionString() %q does not contain Version %q", v, Version)
+	}
+	expectedPlatform := runtime.GOOS + "-" + runtime.GOARCH
+	if !strings.Contains(v, expectedPlatform) {
+		t.Errorf("versionString() %q does not contain platform %q", v, expectedPlatform)
+	}
+	expectedGoVer := strings.TrimPrefix(runtime.Version(), "go")
+	if !strings.Contains(v, expectedGoVer) {
+		t.Errorf("versionString() %q does not contain Go version %q", v, expectedGoVer)
+	}
+}
+
 func TestSuggestRemediationAndCheckErr(t *testing.T) {
 	remediations := []struct {
 		errStr   string
@@ -123,6 +140,11 @@ func TestSuggestRemediationAndCheckErr(t *testing.T) {
 		{"401 Unauthorized: invalid_client credentials", "Run 'myf5 doctor'"},
 		{"HTTP 429 Too Many Requests", "Wait 60 seconds"},
 		{"dial tcp: connection refused", "Verify hostname DNS resolution"},
+		{"dial tcp 10.0.0.1:443: connectex: No connection could be made because the target machine actively refused it.", "Verify hostname DNS resolution"},
+		{"dial tcp 10.0.0.1:443: connect: connection timed out", "Verify hostname DNS resolution"},
+		{"dial tcp 10.0.0.1:443: connectex: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.", "Verify hostname DNS resolution"},
+		{"dial tcp 10.0.0.1:443: connect: no route to host", "Verify hostname DNS resolution"},
+		{"dial tcp 10.0.0.1:443: connect: network is unreachable", "Verify hostname DNS resolution"},
 		{"network timeout occurred", "Verify hostname DNS resolution"},
 		{"directory traversal detected outside destination", "illegal directory traversal"},
 		{"unrelated generic failure", ""},
@@ -168,6 +190,10 @@ func TestSuggestRemediationAndCheckErr(t *testing.T) {
 }
 
 func TestHandleProxyCommand(t *testing.T) {
+	origStdout := os.Stdout
+	t.Cleanup(func() {
+		os.Stdout = origStdout
+	})
 	origProxy := client.GetGlobalProxy()
 	defer func() {
 		if origProxy != nil {
@@ -177,6 +203,24 @@ func TestHandleProxyCommand(t *testing.T) {
 		}
 	}()
 
+	captureStdout := func(fn func()) string {
+		orig := os.Stdout
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("failed to create stdout pipe: %v", err)
+		}
+		os.Stdout = w
+		defer func() {
+			os.Stdout = orig
+		}()
+		fn()
+		w.Close()
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		r.Close()
+		return buf.String()
+	}
+
 	// 1. Status / show when none configured
 	client.ClearGlobalProxy()
 	handleProxyCommand([]string{})
@@ -184,7 +228,15 @@ func TestHandleProxyCommand(t *testing.T) {
 	handleProxyCommand([]string{"status"})
 
 	// 2. Set valid proxy
-	handleProxyCommand([]string{"set", "http://proxy.corp.internal:8080"})
+	setOut := captureStdout(func() {
+		handleProxyCommand([]string{"set", "http://proxy.corp.internal:8080"})
+	})
+	if !strings.Contains(setOut, "MYF5_PROXY") {
+		t.Errorf("expected proxy set output to contain 'MYF5_PROXY', got %q", setOut)
+	}
+	if !strings.Contains(setOut, "--proxy <url>") {
+		t.Errorf("expected proxy set output to contain '--proxy <url>', got %q", setOut)
+	}
 	if p := client.GetGlobalProxy(); p == nil || !strings.Contains(p.String(), "8080") {
 		t.Fatalf("expected proxy to be set, got %v", p)
 	}
@@ -193,7 +245,12 @@ func TestHandleProxyCommand(t *testing.T) {
 	handleProxyCommand([]string{"status"})
 
 	// 3. Clear proxy
-	handleProxyCommand([]string{"clear"})
+	clearOut := captureStdout(func() {
+		handleProxyCommand([]string{"clear"})
+	})
+	if !strings.Contains(clearOut, "unset MYF5_PROXY") {
+		t.Errorf("expected proxy clear output to contain 'unset MYF5_PROXY', got %q", clearOut)
+	}
 	if p := client.GetGlobalProxy(); p != nil {
 		t.Errorf("expected proxy to be cleared, got %v", p)
 	}
@@ -225,6 +282,22 @@ func TestHandleProxyCommand(t *testing.T) {
 	}
 
 	client.ClearGlobalProxy()
+}
+
+// TestVersionIsLinkerOverridable guards against Version being changed back to a const,
+// which would silently break release binary stamping via -ldflags "-X main.Version=<tag>".
+// If Version becomes a const, assigning to it here will fail to compile.
+func TestVersionIsLinkerOverridable(t *testing.T) {
+	origVersion := Version
+	t.Cleanup(func() {
+		Version = origVersion
+	})
+
+	Version = "9.9.9-test"
+	vStr := versionString()
+	if !strings.Contains(vStr, "9.9.9-test") {
+		t.Errorf("expected versionString() to contain %q, got %q", "9.9.9-test", vStr)
+	}
 }
 
 func TestDefaultDownloadsDir(t *testing.T) {
@@ -391,12 +464,8 @@ func TestHandleDoctor(t *testing.T) {
 	}()
 
 	_ = client.SetGlobalProxy("http://127.0.0.1:1")
-	os.Setenv("F5_CLIENT_ID", "dummy-client-id")
-	os.Setenv("F5_CLIENT_SECRET", "dummy-client-secret")
-	defer func() {
-		os.Unsetenv("F5_CLIENT_ID")
-		os.Unsetenv("F5_CLIENT_SECRET")
-	}()
+	t.Setenv("F5_CLIENT_ID", "dummy-client-id")
+	t.Setenv("F5_CLIENT_SECRET", "dummy-client-secret")
 
 	code, exited = runWithExitCapture(func() {
 		handleDoctor(context.Background(), nil)
@@ -1341,6 +1410,26 @@ func TestSubcommandAliasesAndInteractive(t *testing.T) {
 	}
 }
 
+func newInMemoryPipeDialer(handler http.Handler) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			req, err := http.ReadRequest(bufio.NewReader(c2))
+			if err != nil {
+				return
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			resp := rec.Result()
+			_ = resp.Write(c2)
+		}()
+		return c1, nil
+	}
+}
+
 func TestHandleCases_AdditionalBranches(t *testing.T) {
 	// wizard / new action with cancel input in Step 5
 	cancelLines := []string{
@@ -1396,12 +1485,24 @@ func TestHandleCases_AdditionalBranches(t *testing.T) {
 	}
 
 	// With credentials set, authentication fails cleanly
-	os.Setenv("F5_CLIENT_ID", "dummy-id")
-	os.Setenv("F5_CLIENT_SECRET", "dummy-secret")
-	defer func() {
-		os.Unsetenv("F5_CLIENT_ID")
-		os.Unsetenv("F5_CLIENT_SECRET")
-	}()
+	var authHits atomic.Int64
+	mockMux := http.NewServeMux()
+	mockMux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		authHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"access_denied","error_description":"Unauthorized"}`))
+	})
+	dialer := newInMemoryPipeDialer(mockMux)
+	client.SetDialContext(dialer)
+	defer client.SetDialContext(nil)
+
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+	t.Setenv("F5_CLIENT_ID", "dummy-id")
+	t.Setenv("F5_CLIENT_SECRET", "dummy-secret")
+	t.Setenv("F5_AUTH_FQDN", "http://auth.test")
 
 	for _, action := range []string{"list", "metadata"} {
 		code, exited = runWithExitCapture(func() {
@@ -1411,16 +1512,31 @@ func TestHandleCases_AdditionalBranches(t *testing.T) {
 			t.Errorf("expected exit 1 for handleCases %s with failing auth, got %d", action, code)
 		}
 	}
+	if authHits.Load() < 1 {
+		t.Errorf("expected mock auth hits >= 1, got %d", authHits.Load())
+	}
 }
 
 func TestHandleDownloads_AuthBranches(t *testing.T) {
 	// With credentials set, calling families/lines/versions/containers/files triggers getDownloadsClient
-	os.Setenv("F5_CLIENT_ID", "dummy-id")
-	os.Setenv("F5_CLIENT_SECRET", "dummy-secret")
-	defer func() {
-		os.Unsetenv("F5_CLIENT_ID")
-		os.Unsetenv("F5_CLIENT_SECRET")
-	}()
+	var authHits atomic.Int64
+	mockMux := http.NewServeMux()
+	mockMux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		authHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"access_denied","error_description":"Unauthorized"}`))
+	})
+	dialer := newInMemoryPipeDialer(mockMux)
+	client.SetDialContext(dialer)
+	defer client.SetDialContext(nil)
+
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+	t.Setenv("F5_CLIENT_ID", "dummy-id")
+	t.Setenv("F5_CLIENT_SECRET", "dummy-secret")
+	t.Setenv("F5_AUTH_FQDN", "http://auth.test")
 
 	downloadsActions := [][]string{
 		{"families"},
@@ -1439,22 +1555,40 @@ func TestHandleDownloads_AuthBranches(t *testing.T) {
 			t.Errorf("expected exit 1 for handleDownloads %v with failing auth, got %d", args, code)
 		}
 	}
+	if authHits.Load() < 1 {
+		t.Errorf("expected mock auth hits >= 1, got %d", authHits.Load())
+	}
 }
 
 func TestHandleIHealth_AuthBranches(t *testing.T) {
 	// With credentials set, list triggers authentication
-	os.Setenv("F5_CLIENT_ID", "dummy-id")
-	os.Setenv("F5_CLIENT_SECRET", "dummy-secret")
-	defer func() {
-		os.Unsetenv("F5_CLIENT_ID")
-		os.Unsetenv("F5_CLIENT_SECRET")
-	}()
+	var authHits atomic.Int64
+	mockMux := http.NewServeMux()
+	mockMux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		authHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"access_denied","error_description":"Unauthorized"}`))
+	})
+	dialer := newInMemoryPipeDialer(mockMux)
+	client.SetDialContext(dialer)
+	defer client.SetDialContext(nil)
+
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+	t.Setenv("F5_CLIENT_ID", "dummy-id")
+	t.Setenv("F5_CLIENT_SECRET", "dummy-secret")
+	t.Setenv("F5_AUTH_FQDN", "http://auth.test")
 
 	code, exited := runWithExitCapture(func() {
 		handleIHealth(context.Background(), []string{"list"})
 	})
 	if !exited || code != 1 {
 		t.Errorf("expected exit 1 for ihealth list with failing auth, got %d", code)
+	}
+	if authHits.Load() < 1 {
+		t.Errorf("expected mock auth hits >= 1, got %d", authHits.Load())
 	}
 }
 
@@ -1894,9 +2028,9 @@ func TestRunStep1AutoDetectionOptions(t *testing.T) {
 	qkviewFile := filepath.Join(t.TempDir(), "autodetect.qkview")
 	createMockQKViewArchive(t, qkviewFile)
 
-	// Option 1: connect to host (using mock qkview path which getSystemInfoTarget supports)
+	// Option 1: connect to host (platform 1 = BIG-IP/BIG-IQ, auth 1 = Password, mock qkview path)
 	var out1 bytes.Buffer
-	in1 := bufio.NewReader(strings.NewReader("1\n" + qkviewFile + "\nadmin\n"))
+	in1 := bufio.NewReader(strings.NewReader("1\n1\n" + qkviewFile + "\nadmin\n1\n\n"))
 	opts1 := &CaseWizardOptions{}
 	step1, err := runStep1AutoDetection(ctx, in1, &out1, opts1)
 	if err != nil {
@@ -1907,6 +2041,37 @@ func TestRunStep1AutoDetectionOptions(t *testing.T) {
 	}
 	if opts1.SerialNumber != "test-serial-999" {
 		t.Errorf("expected SerialNumber=test-serial-999, got %q", opts1.SerialNumber)
+	}
+	if opts1.ProductFamily != "BIG-IP" {
+		t.Errorf("expected ProductFamily=BIG-IP, got %q", opts1.ProductFamily)
+	}
+
+	// Option 1 with BIG-IQ QKView archive: must map to MyF5 schema ProductFamily="BIG-IP" and Product="BIG-IQ"
+	bigiqQkviewFile := filepath.Join(t.TempDir(), "bigiq.qkview")
+	{
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gw)
+		for name, content := range map[string]string{
+			"VERSION":              "Product: BIG-IQ\nVersion: 8.4.0\nBuild: 0.0.1\nEdition: Final\n",
+			"config/bigip.license": "Registration Key : IQ-REG-KEY-123\nSerial Number : iq-serial-777\n",
+		} {
+			_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(content))})
+			_, _ = tw.Write([]byte(content))
+		}
+		_ = tw.Close()
+		_ = gw.Close()
+		_ = os.WriteFile(bigiqQkviewFile, buf.Bytes(), 0600)
+	}
+	var outIQ bytes.Buffer
+	inIQ := bufio.NewReader(strings.NewReader("1\n1\n" + bigiqQkviewFile + "\nadmin\n1\n\n"))
+	optsIQ := &CaseWizardOptions{}
+	stepIQ, err := runStep1AutoDetection(ctx, inIQ, &outIQ, optsIQ)
+	if err != nil || stepIQ != 2 {
+		t.Errorf("unexpected BIG-IQ step1 result: step=%d err=%v", stepIQ, err)
+	}
+	if optsIQ.ProductFamily != "BIG-IP" || optsIQ.Product != "BIG-IQ" || optsIQ.SerialNumber != "iq-serial-777" {
+		t.Errorf("expected BIG-IQ schema family=BIG-IP product=BIG-IQ serial=iq-serial-777, got %+v", optsIQ)
 	}
 
 	// Option 2: local qkview (with empty or invalid path)
@@ -2030,6 +2195,82 @@ func TestExecutePushToApplianceSuccess(t *testing.T) {
 
 	// 2. Success with json
 	executePushToAppliance(ctx, "http://127.0.0.1", tmpFile, "icontrol", "/shared/images", "admin", 80, "", "BIG-IP", "", "", false, false, true)
+}
+
+// TestApplianceReadyExitCode drives `handleAppliance` end to end against a
+// mock appliance to pin the exit code of the `ready` command, which scripts
+// and CI gates key on.
+//
+// The unready case is a regression test: CheckReadyWithKind reports a device
+// that answers but is not ready as ("", nil) — empty kind, nil error — so the
+// command used to print NOT READY and still exit 0, and a shell gate of the
+// form `myf5 bigip ready host && deploy` would proceed against an appliance
+// that was not ready. The lab matrix caught this as "exit 0 but the device
+// reports NOT READY".
+func TestApplianceReadyExitCode(t *testing.T) {
+	newDialer := func(mux *http.ServeMux) func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				req, err := http.ReadRequest(bufio.NewReader(c2))
+				if err != nil {
+					return
+				}
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, req)
+				_, _ = io.Copy(io.Discard, req.Body)
+				_ = req.Body.Close()
+				resp := rec.Result()
+				_ = resp.Write(c2)
+			}()
+			return c1, nil
+		}
+	}
+
+	t.Setenv("BIGIP_PASSWORD", "secret")
+	ctx := context.Background()
+
+	// Unready: neither the BIG-IP readiness route nor the BIG-IQ echo
+	// fallback reports availability, so no appliance kind is established.
+	unreadyMux := http.NewServeMux()
+	unreadyMux.HandleFunc("/mgmt/tm/sys/ready", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	unreadyMux.HandleFunc("/mgmt/shared/echo", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	client.SetDialContext(newDialer(unreadyMux))
+	code, exited := runWithExitCapture(func() {
+		handleAppliance(ctx, "bigip", []string{"ready", "http://127.0.0.1", "--port", "80"})
+	})
+	client.SetDialContext(nil)
+
+	if !exited || code != 1 {
+		t.Errorf("expected exit 1 for an unready appliance, got code=%d exited=%v", code, exited)
+	}
+
+	// Ready: the appliance answers the readiness route, so the command must
+	// still succeed and must not exit non-zero.
+	readyMux := http.NewServeMux()
+	readyMux.HandleFunc("/mgmt/tm/sys/ready", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind": "tm:sys:ready"}`))
+	})
+	readyMux.HandleFunc("/mgmt/tm/sys/version", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	client.SetDialContext(newDialer(readyMux))
+	code, exited = runWithExitCapture(func() {
+		handleAppliance(ctx, "bigip", []string{"ready", "http://127.0.0.1", "--port", "80"})
+	})
+	client.SetDialContext(nil)
+
+	if exited {
+		t.Errorf("expected no exit for a ready appliance, got code=%d", code)
+	}
 }
 
 func TestHandleCasesUsageAndErrors(t *testing.T) {
@@ -2160,18 +2401,23 @@ func TestHandleCasesWithMockServer(t *testing.T) {
 
 	// 1. handleCases list (open cases)
 	handleCases(ctx, []string{"list"})
+	handleCases(ctx, []string{"list", "--json"})
 
 	// 2. handleCases list --all (open & closed)
 	handleCases(ctx, []string{"list", "--all"})
+	handleCases(ctx, []string{"list", "--all", "--json"})
 
 	// 3. handleCases metadata
 	handleCases(ctx, []string{"metadata"})
+	handleCases(ctx, []string{"metadata", "--json"})
 
 	// 4. handleCases get
 	handleCases(ctx, []string{"get", "C-12345"})
+	handleCases(ctx, []string{"get", "C-12345", "--json"})
 
 	// 5. handleCases comment
 	handleCases(ctx, []string{"comment", "C-12345", "test comment note"})
+	handleCases(ctx, []string{"comment", "C-12345", "test comment note", "--json"})
 }
 
 func TestHandleIHealthWithMockServer(t *testing.T) {
@@ -2227,6 +2473,7 @@ func TestHandleIHealthWithMockServer(t *testing.T) {
 
 	// 1. handleIHealth list
 	handleIHealth(ctx, []string{"list"})
+	handleIHealth(ctx, []string{"list", "--json"})
 
 	// 2. handleIHealth upload with no args -> exit 1
 	code, exited := runWithExitCapture(func() {
@@ -2248,6 +2495,7 @@ func TestHandleIHealthWithMockServer(t *testing.T) {
 	tmpQkview := filepath.Join(t.TempDir(), "test.qkview")
 	_ = os.WriteFile(tmpQkview, []byte("fake-qkview"), 0600)
 	handleIHealth(ctx, []string{"upload", tmpQkview, "C-12345", "test description"})
+	handleIHealth(ctx, []string{"upload", tmpQkview, "C-12345", "test description", "--json"})
 
 	// 5. handleIHealth unknown action -> exit 1
 	code, exited = runWithExitCapture(func() {
@@ -2255,5 +2503,263 @@ func TestHandleIHealthWithMockServer(t *testing.T) {
 	})
 	if !exited || code != 1 {
 		t.Errorf("expected exit 1 on unknown action, got %d", code)
+	}
+}
+
+func TestResolveApplianceCreds_BIGIQPrecedenceAndKnownHosts(t *testing.T) {
+	tmpDir := t.TempDir()
+	khBigIP := filepath.Join(tmpDir, "kh_bigip")
+	khBigIQ := filepath.Join(tmpDir, "kh_bigiq")
+	khFlag := filepath.Join(tmpDir, "kh_flag")
+	emptyKH := filepath.Join(tmpDir, "kh_empty")
+	for _, p := range []string{khBigIP, khBigIQ, khFlag} {
+		if err := os.WriteFile(p, []byte("10.1.1.5 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(emptyKH, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("BIGIP_HOST", "")
+	t.Setenv("BIGIQ_HOST", "")
+	t.Setenv("BIGIP_USER", "bigip-admin")
+	t.Setenv("BIGIP_PASSWORD", "BigipSecret123")
+	t.Setenv("BIGIP_KNOWN_HOSTS", khBigIP)
+	t.Setenv("BIGIQ_USER", "bigiq-admin")
+	t.Setenv("BIGIQ_PASSWORD", "BigiqSecret456")
+	t.Setenv("BIGIQ_KNOWN_HOSTS", khBigIQ)
+
+	// 1. When targetKind is BIG-IQ, BIGIQ_* must take precedence over BIGIP_*
+	iqCreds := resolveApplianceCreds("10.1.1.5", "BIG-IQ", "", "", "", "", false)
+	if iqCreds.TargetKind != "BIG-IQ" {
+		t.Errorf("expected TargetKind BIG-IQ, got %q", iqCreds.TargetKind)
+	}
+	if iqCreds.User != "bigiq-admin" || iqCreds.Password != "BigiqSecret456" {
+		t.Errorf("expected BIGIQ_* credentials to win for BIG-IQ target, got user=%q pw=%q", iqCreds.User, iqCreds.Password)
+	}
+	if iqCreds.KnownHosts != khBigIQ {
+		t.Errorf("expected BIGIQ_KNOWN_HOSTS %q, got %q", khBigIQ, iqCreds.KnownHosts)
+	}
+
+	// 1b. Lowercase hyphenated "big-iq" and unhyphenated "bigiq" both normalize to "BIG-IQ"
+	for _, alias := range []string{"bigiq", "big-iq"} {
+		c := resolveApplianceCreds("10.1.1.5", alias, "", "", "", "", false)
+		if c.TargetKind != "BIG-IQ" || c.User != "bigiq-admin" {
+			t.Errorf("expected alias %q to normalize to BIG-IQ with bigiq-admin, got %+v", alias, c)
+		}
+	}
+
+	// 2. When targetKind is BIG-IP, BIGIP_* must take precedence over BIGIQ_*
+	ipCreds := resolveApplianceCreds("10.1.1.4", "BIG-IP", "", "", "", "", false)
+	if ipCreds.User != "bigip-admin" || ipCreds.Password != "BigipSecret123" || ipCreds.KnownHosts != khBigIP {
+		t.Errorf("expected BIGIP_* credentials to win for BIG-IP target, got %+v", ipCreds)
+	}
+
+	// 3. Explicit --known-hosts flag overrides env KnownHosts
+	overrideCreds := resolveApplianceCredsWithKnownHosts("10.1.1.5", "BIG-IQ", "", "", "", "", khFlag, false)
+	if overrideCreds.KnownHosts != khFlag {
+		t.Errorf("expected flag known_hosts %q to override env, got %q", khFlag, overrideCreds.KnownHosts)
+	}
+
+	// 4. Invalid env MYF5_SSH_KNOWN_HOSTS or empty known_hosts file exits 1
+	t.Setenv("BIGIP_KNOWN_HOSTS", "")
+	t.Setenv("BIGIQ_KNOWN_HOSTS", "")
+	t.Setenv("MYF5_SSH_KNOWN_HOSTS", filepath.Join(tmpDir, "missing_kh"))
+	code, exited := runWithExitCapture(func() {
+		resolveApplianceCreds("10.1.1.5", "BIG-IQ", "", "", "", "", false)
+	})
+	if !exited || code != 1 {
+		t.Errorf("expected exit 1 for nonexistent MYF5_SSH_KNOWN_HOSTS, got code=%d exited=%v", code, exited)
+	}
+
+	t.Setenv("MYF5_SSH_KNOWN_HOSTS", emptyKH)
+	code, exited = runWithExitCapture(func() {
+		resolveApplianceCreds("10.1.1.5", "BIG-IQ", "", "", "", "", false)
+	})
+	if !exited || code != 1 {
+		t.Errorf("expected exit 1 for empty known_hosts file, got code=%d exited=%v", code, exited)
+	}
+}
+
+func TestHandleAppliance_BIGIQReadyAndKnownHostsFlags(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	localISO := filepath.Join(tmpDir, "sample.iso")
+	if err := os.WriteFile(localISO, []byte("iso-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --known-hosts validation errors on handlePush, handlePull, handleAppliance
+	for _, fn := range []func(){
+		func() {
+			handlePush(ctx, []string{"10.1.1.4", localISO, "--known-hosts", filepath.Join(tmpDir, "missing")})
+		},
+		func() { handlePush(ctx, []string{"10.1.1.4", localISO, "--known-hosts="}) },
+		func() {
+			handlePull(ctx, []string{"10.1.1.4", "/shared/images/a.iso", "--known-hosts", filepath.Join(tmpDir, "missing")})
+		},
+		func() { handlePull(ctx, []string{"10.1.1.4", "/shared/images/a.iso", "--known-hosts="}) },
+		func() {
+			handleAppliance(ctx, "bigiq", []string{"info", "10.1.1.5", "--known-hosts", filepath.Join(tmpDir, "missing")})
+		},
+		func() { handleAppliance(ctx, "bigiq", []string{"info", "10.1.1.5", "--known-hosts="}) },
+		func() {
+			handleDownloads(ctx, []string{"get", "BIG-IP", "17.1", "17.1.1", "ISO", "a.iso", "--push", "10.1.1.5", "--push-known-hosts", filepath.Join(tmpDir, "missing")})
+		},
+		func() {
+			handleDownloads(ctx, []string{"get", "BIG-IP", "17.1", "17.1.1", "ISO", "a.iso", "--push", "10.1.1.5", "--push-known-hosts="})
+		},
+	} {
+		code, exited := runWithExitCapture(fn)
+		if !exited || code != 1 {
+			t.Errorf("expected exit 1 for invalid --known-hosts flag, got code=%d exited=%v", code, exited)
+		}
+	}
+
+	// 2. End-to-end `myf5 bigiq ready` wires TargetType: "BIG-IQ" (token login without loginProviderName + machineid-resolver fallback)
+	t.Setenv("BIGIP_PASSWORD", "WrongBigipPassword")
+	t.Setenv("BIGIQ_PASSWORD", "CorrectBigiqPass123")
+	t.Setenv("MYF5_SSH_KNOWN_HOSTS", "")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mgmt/shared/authn/login", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "loginProviderName") || !strings.Contains(string(body), "CorrectBigiqPass123") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":{"token":"iq-cli-tok"}}`))
+	})
+	mux.HandleFunc("/mgmt/tm/sys/ready", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+	mux.HandleFunc("/mgmt/shared/echo", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+	mux.HandleFunc("/mgmt/cm/system/machineid-resolver", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-F5-Auth-Token") != "iq-cli-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	})
+
+	client.SetDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			req, err := http.ReadRequest(bufio.NewReader(c2))
+			if err != nil {
+				return
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			resp := rec.Result()
+			_ = resp.Write(c2)
+		}()
+		return c1, nil
+	})
+	defer client.SetDialContext(nil)
+
+	code, exited := runWithExitCapture(func() {
+		handleAppliance(ctx, "bigiq", []string{"ready", "http://127.0.0.1", "--port", "80"})
+	})
+	if exited {
+		t.Errorf("expected `myf5 bigiq ready` to succeed without exiting non-zero, got code=%d", code)
+	}
+}
+
+func TestHandleAppliance_RemoteGeoIPRejectsAutoDetectedBIGIQ(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("BIGIP_HOST", "")
+	t.Setenv("BIGIQ_HOST", "")
+	t.Setenv("BIGIP_USER", "admin")
+	t.Setenv("BIGIP_PASSWORD", "BigIQPass123")
+	t.Setenv("BIGIQ_USER", "")
+	t.Setenv("BIGIQ_PASSWORD", "")
+
+	var bashCalled atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mgmt/shared/authn/login", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "loginProviderName") {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"status":"fail"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":{"token":"iq-auto-geoip-tok"}}`))
+	})
+	mux.HandleFunc("/mgmt/tm/sys/ready", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-F5-Auth-Token") != "iq-auto-geoip-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/mgmt/shared/failover-state", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-F5-Auth-Token") != "iq-auto-geoip-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"haStatus":{"currentState":"OPERATIONAL"}}`))
+	})
+	mux.HandleFunc("/mgmt/tm/util/bash", func(w http.ResponseWriter, r *http.Request) {
+		bashCalled.Store(true)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	client.SetDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			req, err := http.ReadRequest(bufio.NewReader(c2))
+			if err != nil {
+				return
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			resp := rec.Result()
+			resp.Close = true
+			_ = resp.Write(c2)
+		}()
+		return c1, nil
+	})
+	defer client.SetDialContext(nil)
+
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+
+	code, exited := runWithExitCapture(func() {
+		// Remote zip path (does not exist locally) on auto-detected BIG-IQ host
+		handleAppliance(ctx, "auto", []string{"geoip", "http://127.0.0.1", "/var/tmp/nonexistent-remote-geoip.zip", "--port", "80"})
+	})
+
+	_ = w.Close()
+	os.Stderr = origStderr
+	var errBuf bytes.Buffer
+	_, _ = io.Copy(&errBuf, r)
+	_ = r.Close()
+
+	if !exited || code != 1 {
+		t.Fatalf("expected remote geoip on auto-detected BIG-IQ to exit 1, got code=%d exited=%v stderr=%q", code, exited, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "only supported on BIG-IP appliances") {
+		t.Errorf("expected BIG-IP-only error in stderr, got %q", errBuf.String())
+	}
+	if bashCalled.Load() {
+		t.Error("remote geoip executed /mgmt/tm/util/bash on an auto-detected BIG-IQ appliance")
 	}
 }

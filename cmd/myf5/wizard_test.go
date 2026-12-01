@@ -4,9 +4,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"myf5-cli/pkg/bigip"
+	"myf5-cli/pkg/cases"
+	"myf5-cli/pkg/f5os"
 )
 
 func TestDetectSystemTimezone(t *testing.T) {
@@ -397,5 +405,195 @@ func TestRunCaseWizard_LifecycleWarnings(t *testing.T) {
 	}
 	if !strings.Contains(outStr, "F5 Support may provide limited assistance for EOL releases") {
 		t.Errorf("expected EOL limited assistance notice in review confirmation, got:\n%s", outStr)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func newMockSchemaCasesClient(t *testing.T) *cases.Client {
+	t.Helper()
+	metaPayload := map[string]interface{}{
+		"data": map[string]interface{}{
+			"prodFamilies": []interface{}{
+				map[string]interface{}{
+					"name": "BIG-IP",
+					"products": []interface{}{
+						map[string]interface{}{
+							"name":     "BIG-IP LTM",
+							"versions": []interface{}{"17.5.1", "17.1.1"},
+						},
+						map[string]interface{}{
+							"name":     "F5OS",
+							"versions": []interface{}{"2.0.0", "1.8.2"},
+						},
+						map[string]interface{}{
+							"name":     "BIG-IQ",
+							"versions": []interface{}{"8.4.0"},
+						},
+					},
+				},
+			},
+			"priorities": []interface{}{
+				cases.PrioritySiteDown,
+				cases.PrioritySiteAtRisk,
+				cases.PriorityPerformanceDegraded,
+				cases.PriorityGeneralAssistance,
+			},
+			"reasonsForContact":       []interface{}{"Account Related", "General Problem", "Security Related"},
+			"preferredContactMethods": []interface{}{"Email", "Mobile", "Phone"},
+			"timeZones":               []interface{}{"(GMT -5:00) EST - Eastern Standard Time", "(GMT 0:00) Greenwich Mean Time"},
+		},
+	}
+	raw, err := json.Marshal(metaPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &cases.Client{
+		BaseFQDN: "support.apis.f5.com",
+		Token:    "test-token",
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       nopReadCloser(bytes.NewReader(raw)),
+				}, nil
+			}),
+		},
+	}
+}
+
+type nopCloserReader struct{ *bytes.Reader }
+
+func (nopCloserReader) Close() error { return nil }
+
+func nopReadCloser(r *bytes.Reader) nopCloserReader { return nopCloserReader{r} }
+
+func TestRunCaseWizard_LiveAuthPromptSSHKeyAndNoInvalidPlatformDefault(t *testing.T) {
+	origBIGIP := wizardFetchBIGIPInfo
+	defer func() { wizardFetchBIGIPInfo = origBIGIP }()
+
+	tmpKey := filepath.Join(t.TempDir(), "test_id_ed25519")
+	if err := os.WriteFile(tmpKey, []byte("dummy-key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotKeyPath, gotMethod string
+	wizardFetchBIGIPInfo = func(ctx context.Context, host, user string, pwBytes []byte, keyPath, knownHosts, method string) (*bigip.SystemInfo, error) {
+		gotKeyPath = keyPath
+		gotMethod = method
+		// Simulate BIG-IP VE with Platform "Z100" and an unlisted version "16.1.3.4"
+		return &bigip.SystemInfo{
+			Product:            "BIG-IP",
+			Platform:           "Z100",
+			Version:            "16.1.3.4",
+			RegistrationKey:    "ABCDE-FGHIJ-KLMNO-PQRST-UVWXYZ1",
+			Hostname:           "ve-lab.example.local",
+			ProvisionedModules: map[string]string{"ltm": "nominal"},
+		}, nil
+	}
+
+	inputLines := []string{
+		"1",                           // Step 1: live appliance
+		"1",                           // Platform: BIG-IP / BIG-IQ
+		"10.0.0.10",                   // Host
+		"admin",                       // Username
+		"2",                           // Auth method: SSH private key
+		tmpKey,                        // SSH key path
+		"",                            // Step 2: Product Family (default BIG-IP from schema)
+		"",                            // Product (default BIG-IP LTM — NEVER BIG-IP Z100!)
+		"17.5.1",                      // Version (unlisted 16.1.3.4 was cleared, so user must supply valid version)
+		"",                            // Serial Number (default from auto-detect)
+		"4",                           // Step 3: Priority
+		"2",                           // Reason (General Problem)
+		"VE health check issue",       // Subject
+		"Observed pool member toggle", // Description
+		"ops@example.com",             // Step 4: Email
+		"",                            // Contact Method (Email)
+		"(GMT -5:00) EST - Eastern Standard Time", // Timezone (explicit schema value — host-TZ independent)
+		"",  // Hostname (default)
+		"",  // Ticket Ref
+		"d", // Step 5: Dry Run
+		"n", // Do not submit
+	}
+
+	var out bytes.Buffer
+	err := RunCaseWizard(context.Background(), strings.NewReader(strings.Join(inputLines, "\n")+"\n"), &out, newMockSchemaCasesClient(t))
+	if err != nil {
+		t.Fatalf("wizard failed: %v\noutput:\n%s", err, out.String())
+	}
+
+	if gotMethod != "ssh" || gotKeyPath != tmpKey {
+		t.Fatalf("expected SSH key auth (method=ssh, key=%s), got method=%q key=%q", tmpKey, gotMethod, gotKeyPath)
+	}
+	outStr := out.String()
+	if strings.Contains(outStr, "BIG-IP Z100") {
+		t.Fatalf("wizard must NEVER suggest non-schema platform 'BIG-IP Z100', got:\n%s", outStr)
+	}
+	if strings.Contains(outStr, "[16.1.3.4]") {
+		t.Fatalf("wizard must NOT offer unlisted version default [16.1.3.4], got:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, `"product": "BIG-IP LTM"`) {
+		t.Errorf("expected schema-valid product 'BIG-IP LTM' in payload, got:\n%s", outStr)
+	}
+}
+
+func TestRunCaseWizard_LiveF5OSPasswordAutoDetect(t *testing.T) {
+	origF5OS := wizardFetchF5OSInfo
+	defer func() { wizardFetchF5OSInfo = origF5OS }()
+
+	var gotUser, gotPin, gotPW string
+	wizardFetchF5OSInfo = func(ctx context.Context, host, user string, pwBytes []byte, keyPath, knownHosts, tlsPin, caCert, method string, insecure bool) (*f5os.SystemInfo, error) {
+		gotUser = user
+		gotPin = tlsPin
+		gotPW = string(pwBytes)
+		return &f5os.SystemInfo{
+			Role:                f5os.RoleVELOSPartition,
+			ServiceVersion:      "1.8.2-28311",
+			BladeOSVersion:      "1.8.2-28311",
+			PartitionName:       "newPartition",
+			ChassisSerialNumber: "f5-velos-sn123",
+		}, nil
+	}
+
+	inputLines := []string{
+		"1",                        // Step 1: live appliance
+		"2",                        // Platform: F5OS
+		"10.154.54.60",             // Host
+		"admin",                    // Username
+		"1",                        // Auth method: Password
+		"labpass123",               // Password
+		"sha256:abcd",              // Optional TLS pin
+		"",                         // Step 2: Product Family (BIG-IP)
+		"",                         // Product (F5OS)
+		"",                         // Version (1.8.2 — stripped build suffix, in schema!)
+		"",                         // Serial (f5-velos-sn123)
+		"4",                        // Priority
+		"2",                        // Reason
+		"VELOS partition alarm",    // Subject
+		"Fan module speed warning", // Description
+		"netops@example.com",       // Email
+		"",                         // Contact Method
+		"(GMT -5:00) EST - Eastern Standard Time", // Timezone (explicit schema value — host-TZ independent)
+		"",  // Hostname (newPartition)
+		"",  // Ticket Ref
+		"d", // Dry Run
+		"n", // Exit
+	}
+
+	var out bytes.Buffer
+	err := RunCaseWizard(context.Background(), strings.NewReader(strings.Join(inputLines, "\n")+"\n"), &out, newMockSchemaCasesClient(t))
+	if err != nil {
+		t.Fatalf("F5OS wizard failed: %v\noutput:\n%s", err, out.String())
+	}
+
+	if gotUser != "admin" || gotPW != "labpass123" || gotPin != "sha256:abcd" {
+		t.Fatalf("unexpected F5OS auth params: user=%q pw=%q pin=%q", gotUser, gotPW, gotPin)
+	}
+	outStr := out.String()
+	if !strings.Contains(outStr, `"productFamily": "BIG-IP"`) || !strings.Contains(outStr, `"product": "F5OS"`) || !strings.Contains(outStr, `"version": "1.8.2"`) {
+		t.Errorf("expected schema-valid F5OS payload fields, got:\n%s", outStr)
 	}
 }

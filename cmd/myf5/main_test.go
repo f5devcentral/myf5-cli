@@ -282,3 +282,18 @@ func TestResolveApplianceCreds_HostBinding(t *testing.T) {
 		t.Errorf("expected NO password for unrelated host 1.2.3.4, got leaked password %q", creds3.Password)
 	}
 }
+
+func TestDetectApplianceKind_DoesNotZeroCallerPasswordBytes(t *testing.T) {
+	pw := "ValidLabPass123456"
+	pwBytes := []byte(pw)
+
+	// Unreachable loopback port: detectApplianceKind creates a temporary client and defers c.Zero().
+	// It must copy pwBytes rather than zeroing the caller's slice before push/pull runs.
+	gotKind := detectApplianceKind(context.Background(), "http://127.0.0.1:1", 1, "admin", pw, pwBytes, "", "", "BIG-IP")
+	if gotKind != "BIG-IP" {
+		t.Errorf("expected fallback kind BIG-IP, got %q", gotKind)
+	}
+	if string(pwBytes) != pw {
+		t.Fatalf("detectApplianceKind corrupted caller pwBytes: got %q (len=%d), want %q", string(pwBytes), len(pwBytes), pw)
+	}
+}

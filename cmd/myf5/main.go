@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,7 +31,17 @@ import (
 	"golang.org/x/term"
 )
 
-const Version = "1.1.0"
+// Version is the CLI release version, overridden during release builds via -ldflags "-X main.Version=<tag>".
+var Version = "1.1.0"
+
+const (
+	proxySetNote   = "Note: this only affects the current myf5 process (for example, an interactive session). For other commands, set MYF5_PROXY or pass --proxy <url> each time."
+	proxyClearNote = "Note: this only affects the current myf5 process. To stop using a proxy for other commands, unset MYF5_PROXY and don't pass --proxy."
+)
+
+func versionString() string {
+	return fmt.Sprintf("myf5-cli version %s (Go %s / %s-%s)", Version, strings.TrimPrefix(runtime.Version(), "go"), runtime.GOOS, runtime.GOARCH)
+}
 
 func main() {
 	runMain(os.Args)
@@ -144,6 +155,8 @@ func executeSubcommand(ctx context.Context, subcommand string, args []string) {
 		handleIHealth(ctx, args)
 	case "bigip", "bigiq", "appliance", "device":
 		handleAppliance(ctx, subcommand, args)
+	case "f5os":
+		handleF5OS(ctx, args)
 	case "ready", "info", "sysinfo", "system-info", "serial", "sn", "serialnumber", "qkview", "geoip":
 		handleAppliance(ctx, "auto", append([]string{subcommand}, args...))
 	case "push", "upload":
@@ -157,7 +170,7 @@ func executeSubcommand(ctx context.Context, subcommand string, args []string) {
 	case "interactive", "shell", "repl", "i":
 		startInteractive()
 	case "version", "--version", "-v":
-		fmt.Printf("myf5-cli version %s (Go 1.27.1 / darwin-arm64)\n", Version)
+		fmt.Println(versionString())
 	case "help", "--help", "-h":
 		printUsage()
 	default:
@@ -203,6 +216,8 @@ func printCommandHelp(subcommand string) {
 		printApplianceUsage("BIG-IP")
 	case "bigiq":
 		printApplianceUsage("BIG-IQ")
+	case "f5os":
+		printF5OSUsage()
 	case "push":
 		printPushUsage()
 	case "pull", "fetch":
@@ -265,6 +280,7 @@ USAGE:
     myf5 %s ready <host>
     myf5 %s info <host | file.qkview> [--json]
     myf5 %s serial <host | file.qkview> [--json]
+    myf5 %s qkview <host> [--dest <path>] [--keep-remote] [--method auto|icontrol|scp]
     myf5 %s push <host> <file> [--dest <path>] [--method auto|icontrol|scp]
     myf5 %s download <host> <remote-file> [-o <dest>] [--method auto|icontrol|scp]
 
@@ -272,11 +288,13 @@ OPTIONS:
     --user <username>       Appliance username (default: admin)
     --port <port>           Port override (default: 443 for REST, 22 for SCP)
     -i <key-path>           SSH private key file
+    --known-hosts <path>    OpenSSH known_hosts file for strict host-key verification
     --cert <cert-path>      TLS client certificate for mTLS
     --cert-key <key-path>   TLS client private key
     --method <method>       Transfer method: auto, icontrol, or scp
+    --keep-remote           Keep generated QKView file on appliance after download
     --json                  Output machine-readable JSON
-`, cmdName, cmdName, cmdName, cmdName, cmdName, cmdName)
+`, cmdName, cmdName, cmdName, cmdName, cmdName, cmdName, cmdName)
 	} else {
 		fmt.Printf(`myf5 %s - Manage BIG-IP TMOS Appliance
 
@@ -293,6 +311,7 @@ OPTIONS:
     --user <username>       Appliance username (default: admin)
     --port <port>           Port override (default: 443 for REST, 22 for SCP)
     -i <key-path>           SSH private key file
+    --known-hosts <path>    OpenSSH known_hosts file for strict host-key verification
     --cert <cert-path>      TLS client certificate for mTLS
     --cert-key <key-path>   TLS client private key
     --method <method>       Transfer method: auto, icontrol, or scp
@@ -319,6 +338,7 @@ OPTIONS:
     --user <username>       Appliance user (default: admin)
     --port <port>           Port override
     -i <key-path>           SSH private key path
+    --known-hosts <path>    OpenSSH known_hosts file for strict host-key verification
     --cert <cert-path>      TLS client certificate
     --cert-key <key-path>   TLS client private key`)
 }
@@ -336,6 +356,7 @@ OPTIONS:
     --user <username>       Appliance user (default: admin)
     --port <port>           Port override
     -i <key-path>           SSH private key path
+    --known-hosts <path>    OpenSSH known_hosts file for strict host-key verification
     --cert <cert-path>      TLS client certificate
     --cert-key <key-path>   TLS client private key`)
 }
@@ -379,6 +400,7 @@ func handleProxyCommand(args []string) {
 	if args[0] == "clear" || args[0] == "unset" || args[0] == "off" {
 		client.ClearGlobalProxy()
 		fmt.Println("Global proxy cleared. Outbound connections will connect directly (unless environment proxy is active).")
+		fmt.Println(proxyClearNote)
 		return
 	}
 	if args[0] == "set" && len(args) > 1 {
@@ -388,6 +410,7 @@ func handleProxyCommand(args []string) {
 			return
 		}
 		fmt.Printf("Global proxy set to %s\n", client.RedactProxyURL(args[1]))
+		fmt.Println(proxySetNote)
 		return
 	}
 	if err := client.SetGlobalProxy(args[0]); err != nil {
@@ -396,6 +419,7 @@ func handleProxyCommand(args []string) {
 		return
 	}
 	fmt.Printf("Global proxy set to %s\n", client.RedactProxyURL(args[0]))
+	fmt.Println(proxySetNote)
 }
 
 func printDoctorUsage() {
@@ -428,7 +452,8 @@ COMMANDS:
     wizard       Launch interactive guided support case creation wizard
     ihealth      Upload and inspect QKView diagnostic bundles on iHealth
     bigip        Manage BIG-IP TMOS appliances (ready check, info, serial, QKView generation, push, download)
-    bigiq        Manage BIG-IQ appliances (ready check, info, serial, push, download)
+    bigiq        Manage BIG-IQ appliances (ready check, info, serial, QKView generation, push, download)
+    f5os         Manage F5OS appliances — rSeries & VELOS (ready, info, serial, qkview, push, pull, ls)
     push         Push software downloads or files to BIG-IP / BIG-IQ (auto failover)
     pull         Download files from BIG-IP / BIG-IQ (auto failover)
     geoip        Apply GeoIP database package to BIG-IP appliance (alias: bigip geoip)
@@ -495,7 +520,11 @@ func suggestRemediation(err error) string {
 	if strings.Contains(msg, "429") || strings.Contains(msg, "Too Many Requests") {
 		return "  • MyF5 APIs enforce a rate limit of approximately 10 requests per minute.\n  • Wait 60 seconds before retrying your command."
 	}
-	if strings.Contains(msg, "connection refused") || strings.Contains(msg, "timeout") || strings.Contains(msg, "no such host") || strings.Contains(msg, "i/o timeout") {
+	if strings.Contains(msg, "connection refused") || strings.Contains(msg, "actively refused") ||
+		strings.Contains(msg, "timeout") || strings.Contains(msg, "timed out") ||
+		strings.Contains(msg, "did not properly respond") ||
+		strings.Contains(msg, "no such host") || strings.Contains(msg, "no route to host") ||
+		strings.Contains(msg, "network is unreachable") || strings.Contains(msg, "i/o timeout") {
 		return "  • Verify hostname DNS resolution and that port 443 (HTTPS) or 22 (SSH) is reachable.\n  • Check security group and firewall egress rules.\n  • Run 'myf5 doctor' to test network egress."
 	}
 	if strings.Contains(msg, "traversal") || strings.Contains(msg, "outside destination") {
@@ -525,6 +554,7 @@ func handleDownloads(ctx context.Context, args []string) {
 	pushUser := ""
 	pushPort := 0
 	pushKey := ""
+	pushKnownHosts := ""
 	pushTarget := "BIG-IP"
 	pushCert := ""
 	pushCertKey := ""
@@ -550,13 +580,15 @@ func handleDownloads(ctx context.Context, args []string) {
 			}
 		} else if strings.HasPrefix(arg, "--profile=") {
 			profileVal = strings.TrimPrefix(arg, "--profile=")
-		} else if arg == "--push" {
+		} else if arg == "--push" || arg == "--push-to" {
 			if i+1 < len(actionArgs) {
 				pushHost = actionArgs[i+1]
 				i++
 			}
 		} else if strings.HasPrefix(arg, "--push=") {
 			pushHost = strings.TrimPrefix(arg, "--push=")
+		} else if strings.HasPrefix(arg, "--push-to=") {
+			pushHost = strings.TrimPrefix(arg, "--push-to=")
 		} else if arg == "--push-method" {
 			if i+1 < len(actionArgs) {
 				pushMethod = actionArgs[i+1]
@@ -596,6 +628,15 @@ func handleDownloads(ctx context.Context, args []string) {
 			}
 		} else if strings.HasPrefix(arg, "--push-key=") {
 			pushKey = strings.TrimPrefix(arg, "--push-key=")
+		} else if arg == "--push-known-hosts" {
+			pushKnownHosts = requireFlagValue(actionArgs, i, arg)
+			i++
+		} else if strings.HasPrefix(arg, "--push-known-hosts=") {
+			pushKnownHosts = strings.TrimPrefix(arg, "--push-known-hosts=")
+			if pushKnownHosts == "" {
+				fmt.Fprintf(os.Stderr, "[ERROR] Flag --push-known-hosts requires a value\n")
+				exitFunc(1)
+			}
 		} else if arg == "--push-target" {
 			if i+1 < len(actionArgs) {
 				pushTarget = actionArgs[i+1]
@@ -626,6 +667,15 @@ func handleDownloads(ctx context.Context, args []string) {
 		} else {
 			remaining = append(remaining, arg)
 		}
+	}
+
+	if pushKnownHosts != "" {
+		cleanKH, err := bigip.ValidateCredentialFilePath(pushKnownHosts, "SSH known_hosts")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[ERROR] %v\n", err)
+			exitFunc(1)
+		}
+		pushKnownHosts = cleanKH
 	}
 
 	// Helper to get authenticated client
@@ -837,7 +887,7 @@ func handleDownloads(ctx context.Context, args []string) {
 		bar.Finish(fmt.Sprintf("Download verified and complete: %s", outPath))
 		if pushHost != "" {
 			fmt.Printf("\n--- Automatic Appliance Push Requested ---\n")
-			executePushToAppliance(ctx, pushHost, outPath, pushMethod, pushDest, pushUser, pushPort, pushKey, pushTarget, pushCert, pushCertKey, pushApplyGeoIP, pushKeepExtracted, false)
+			executePushToApplianceWithKnownHosts(ctx, pushHost, outPath, pushMethod, pushDest, pushUser, pushPort, pushKey, pushKnownHosts, pushTarget, pushCert, pushCertKey, pushApplyGeoIP, pushKeepExtracted, false)
 		}
 
 	case "browse":
@@ -1415,17 +1465,26 @@ func handleCases(ctx context.Context, args []string) {
 		// person normally wants. Without --all there was no way to see a closed
 		// case at all, which looked identical to the tool failing to find it.
 		showClosed := false
+		outputJSON := false
 		for _, a := range args[1:] {
 			switch a {
 			case "--all", "-a":
 				showClosed = true
+			case "--json":
+				outputJSON = true
 			default:
-				fmt.Fprintf(os.Stderr, "Unknown flag %q\n\nUsage: myf5 cases list [--all]\n", a)
+				fmt.Fprintf(os.Stderr, "Unknown flag %q\n\nUsage: myf5 cases list [--all] [--json]\n", a)
 				exitFunc(1)
 			}
 		}
 		resp, err := client.ListCases(ctx, showClosed)
 		checkErr(ctx, err, "Failed to list cases")
+		if outputJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(resp)
+			break
+		}
 		if showClosed {
 			fmt.Println("MyF5 Support Cases (open and closed):")
 		} else {
@@ -1444,18 +1503,43 @@ func handleCases(ctx context.Context, args []string) {
 			}
 		}
 	case "metadata":
+		outputJSON := false
+		for _, a := range args[1:] {
+			switch a {
+			case "--json":
+				outputJSON = true
+			default:
+				fmt.Fprintf(os.Stderr, "Unknown flag %q\n\nUsage: myf5 cases metadata [--json]\n", a)
+				exitFunc(1)
+			}
+		}
 		resp, err := client.GetMetadata(ctx)
 		checkErr(ctx, err, "Failed to get metadata")
+		if outputJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(resp)
+			break
+		}
 		fmt.Printf("Case Metadata Schema retrieved (%d root keys).\n", len(resp.Data))
 	case "comment":
-		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "Usage: myf5 cases comment <case-number> [note]")
+		outputJSON := false
+		var cArgs []string
+		for _, a := range args[1:] {
+			if a == "--json" {
+				outputJSON = true
+				continue
+			}
+			cArgs = append(cArgs, a)
+		}
+		if len(cArgs) < 1 {
+			fmt.Fprintln(os.Stderr, "Usage: myf5 cases comment <case-number> [note] [--json]")
 			exitFunc(1)
 		}
-		caseNum := args[1]
+		caseNum := cArgs[0]
 		var note string
-		if len(args) >= 3 {
-			note = strings.Join(args[2:], " ")
+		if len(cArgs) >= 2 {
+			note = strings.Join(cArgs[1:], " ")
 		} else {
 			fmt.Printf("Enter comment notes for case %s:\n", caseNum)
 			reader := bufio.NewReader(os.Stdin)
@@ -1504,18 +1588,39 @@ func handleCases(ctx context.Context, args []string) {
 			fmt.Fprintf(os.Stderr, "[ERROR] Failed to add comment: %s\n", msg)
 			exitFunc(1)
 		}
+		if outputJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(resp)
+			break
+		}
 		if resp.Data.CaseNumber != "" {
 			fmt.Printf("Comment added to case %s (updated %s).\n", resp.Data.CaseNumber, resp.Data.UpdatedDate)
 		} else {
 			fmt.Println("Comment added successfully.")
 		}
 	case "get", "show", "detail":
-		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "Usage: myf5 cases get <case-number>")
+		outputJSON := false
+		var gArgs []string
+		for _, a := range args[1:] {
+			if a == "--json" {
+				outputJSON = true
+				continue
+			}
+			gArgs = append(gArgs, a)
+		}
+		if len(gArgs) < 1 {
+			fmt.Fprintln(os.Stderr, "Usage: myf5 cases get <case-number> [--json]")
 			exitFunc(1)
 		}
-		detail, err := client.GetCase(ctx, args[1])
+		detail, err := client.GetCase(ctx, gArgs[0])
 		checkErr(ctx, err, "Failed to retrieve case")
+		if outputJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(detail)
+			break
+		}
 		printCaseDetail(detail)
 	case "create":
 		handleCaseCreate(ctx, client, args[1:])
@@ -1822,8 +1927,24 @@ func handleIHealth(ctx context.Context, args []string) {
 
 	switch action {
 	case "list":
+		outputJSON := false
+		for _, a := range args[1:] {
+			switch a {
+			case "--json":
+				outputJSON = true
+			default:
+				fmt.Fprintf(os.Stderr, "Unknown flag %q\n\nUsage: myf5 ihealth list [--json]\n", a)
+				exitFunc(1)
+			}
+		}
 		summaries, err := client.ListQKViews(ctx)
 		checkErr(ctx, err, "Failed to list iHealth QKViews")
+		if outputJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(summaries)
+			break
+		}
 		if len(summaries) == 0 {
 			fmt.Println("No QKViews found.")
 			break
@@ -1849,18 +1970,27 @@ func handleIHealth(ctx context.Context, args []string) {
 			}
 		}
 	case "upload":
-		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "Usage: myf5 ihealth upload <file.qkview> [case-number] [description]")
+		outputJSON := false
+		var uArgs []string
+		for _, a := range args[1:] {
+			if a == "--json" {
+				outputJSON = true
+				continue
+			}
+			uArgs = append(uArgs, a)
+		}
+		if len(uArgs) < 1 {
+			fmt.Fprintln(os.Stderr, "Usage: myf5 ihealth upload <file.qkview> [case-number] [description] [--json]")
 			exitFunc(1)
 		}
-		filePath := args[1]
+		filePath := uArgs[0]
 		caseNum := ""
-		if len(args) >= 3 {
-			caseNum = args[2]
+		if len(uArgs) >= 2 {
+			caseNum = uArgs[1]
 		}
 		desc := ""
-		if len(args) >= 4 {
-			desc = args[3]
+		if len(uArgs) >= 3 {
+			desc = uArgs[2]
 		}
 		fileStat, err := os.Stat(filePath)
 		if err != nil {
@@ -1885,6 +2015,12 @@ func handleIHealth(ctx context.Context, args []string) {
 			exitFunc(1)
 		}
 		bar.Finish(fmt.Sprintf("QKView uploaded. iHealth ID: %s (Status: %s)", resp.ID, resp.Status))
+		if outputJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(resp)
+			break
+		}
 		if resp.ID != "" {
 			fmt.Printf("    https://ihealth.f5.com/qkview-analyzer/qv/%s\n", resp.ID)
 		}
@@ -1901,6 +2037,7 @@ type ApplianceCreds struct {
 	Cert       string
 	Key        string
 	Identity   string
+	KnownHosts string
 	TargetKind string
 }
 
@@ -1918,6 +2055,10 @@ func rejectSecretFlag(flagName string) {
 }
 
 func resolveApplianceCreds(host, targetKind, flagUser, flagCert, flagKey, flagIdentity string, isSCP bool) ApplianceCreds {
+	return resolveApplianceCredsWithKnownHosts(host, targetKind, flagUser, flagCert, flagKey, flagIdentity, "", isSCP)
+}
+
+func resolveApplianceCredsWithKnownHosts(host, targetKind, flagUser, flagCert, flagKey, flagIdentity, flagKnownHosts string, isSCP bool) ApplianceCreds {
 	isLocalFile := false
 	if fi, err := os.Stat(host); err == nil && fi.Mode().IsRegular() {
 		isLocalFile = true
@@ -1959,6 +2100,13 @@ func resolveApplianceCreds(host, targetKind, flagUser, flagCert, flagKey, flagId
 		if bigiqAllowed {
 			prefixes = append(prefixes, "BIGIQ")
 		}
+	} else if strings.EqualFold(targetKind, "BIG-IQ") || strings.EqualFold(targetKind, "bigiq") || strings.EqualFold(targetKind, "big-iq") {
+		if bigiqAllowed {
+			prefixes = append(prefixes, "BIGIQ")
+		}
+		if bigipAllowed {
+			prefixes = append(prefixes, "BIGIP")
+		}
 	} else {
 		if bigipAllowed {
 			prefixes = append(prefixes, "BIGIP")
@@ -1976,9 +2124,9 @@ func resolveApplianceCreds(host, targetKind, flagUser, flagCert, flagKey, flagId
 		} else {
 			targetKind = "auto"
 		}
-	} else if strings.EqualFold(targetKind, "bigiq") {
+	} else if strings.EqualFold(targetKind, "bigiq") || strings.EqualFold(targetKind, "big-iq") {
 		targetKind = "BIG-IQ"
-	} else if strings.EqualFold(targetKind, "bigip") {
+	} else if strings.EqualFold(targetKind, "bigip") || strings.EqualFold(targetKind, "big-ip") {
 		targetKind = "BIG-IP"
 	}
 
@@ -2060,6 +2208,23 @@ func resolveApplianceCreds(host, targetKind, flagUser, flagCert, flagKey, flagId
 		}
 	}
 
+	// SSH Known Hosts
+	if flagKnownHosts != "" {
+		creds.KnownHosts = flagKnownHosts
+	} else if kh := getEnv("_KNOWN_HOSTS"); kh != "" {
+		creds.KnownHosts = kh
+	} else if kh := os.Getenv("MYF5_SSH_KNOWN_HOSTS"); kh != "" {
+		creds.KnownHosts = kh
+	}
+	if creds.KnownHosts != "" {
+		cleanKH, err := bigip.ValidateCredentialFilePath(creds.KnownHosts, "SSH known_hosts")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[ERROR] %v\n", err)
+			exitFunc(1)
+		}
+		creds.KnownHosts = cleanKH
+	}
+
 	return creds
 }
 
@@ -2086,6 +2251,7 @@ func handlePush(ctx context.Context, args []string) {
 	method := "auto"
 	destPath := ""
 	keyPath := ""
+	knownHostsPath := ""
 	targetKind := "auto"
 	certPath := ""
 	certKeyPath := ""
@@ -2136,6 +2302,15 @@ func handlePush(ctx context.Context, args []string) {
 			i++
 		} else if strings.HasPrefix(arg, "--identity=") {
 			keyPath = strings.TrimPrefix(arg, "--identity=")
+		} else if arg == "--known-hosts" {
+			knownHostsPath = requireFlagValue(args, i, arg)
+			i++
+		} else if strings.HasPrefix(arg, "--known-hosts=") {
+			knownHostsPath = strings.TrimPrefix(arg, "--known-hosts=")
+			if knownHostsPath == "" {
+				fmt.Fprintf(os.Stderr, "[ERROR] Flag --known-hosts requires a value\n")
+				exitFunc(1)
+			}
 		} else if arg == "--target" || arg == "-t" {
 			targ := requireFlagValue(args, i, arg)
 			if !strings.EqualFold(targ, "bigiq") && !strings.EqualFold(targ, "big-iq") && !strings.EqualFold(targ, "bigip") && !strings.EqualFold(targ, "big-ip") && !strings.EqualFold(targ, "auto") {
@@ -2177,6 +2352,15 @@ func handlePush(ctx context.Context, args []string) {
 		}
 	}
 
+	if knownHostsPath != "" {
+		cleanKH, err := bigip.ValidateCredentialFilePath(knownHostsPath, "SSH known_hosts")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[ERROR] %v\n", err)
+			exitFunc(1)
+		}
+		knownHostsPath = cleanKH
+	}
+
 	if len(positional) < 2 {
 		printPushUsage()
 		exitFunc(1)
@@ -2189,9 +2373,9 @@ func handlePush(ctx context.Context, args []string) {
 	host := positional[0]
 	localFile := positional[1]
 
-	creds := resolveApplianceCreds(host, targetKind, user, certPath, certKeyPath, keyPath, method == "scp" || method == "ssh")
+	creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp" || method == "ssh")
 
-	executePushToAppliance(ctx, host, localFile, method, destPath, creds.User, port, creds.Identity, creds.TargetKind, creds.Cert, creds.Key, applyGeoIP, keepExtracted, jsonOutput)
+	executePushToApplianceWithKnownHosts(ctx, host, localFile, method, destPath, creds.User, port, creds.Identity, creds.KnownHosts, creds.TargetKind, creds.Cert, creds.Key, applyGeoIP, keepExtracted, jsonOutput)
 }
 
 func handlePull(ctx context.Context, args []string) {
@@ -2206,6 +2390,7 @@ func handlePull(ctx context.Context, args []string) {
 	method := "auto"
 	localDest := ""
 	keyPath := ""
+	knownHostsPath := ""
 	targetKind := "auto"
 	certPath := ""
 	certKeyPath := ""
@@ -2255,6 +2440,15 @@ func handlePull(ctx context.Context, args []string) {
 			i++
 		} else if strings.HasPrefix(arg, "--identity=") {
 			keyPath = strings.TrimPrefix(arg, "--identity=")
+		} else if arg == "--known-hosts" {
+			knownHostsPath = requireFlagValue(args, i, arg)
+			i++
+		} else if strings.HasPrefix(arg, "--known-hosts=") {
+			knownHostsPath = strings.TrimPrefix(arg, "--known-hosts=")
+			if knownHostsPath == "" {
+				fmt.Fprintf(os.Stderr, "[ERROR] Flag --known-hosts requires a value\n")
+				exitFunc(1)
+			}
 		} else if arg == "--target" || arg == "-t" {
 			targ := requireFlagValue(args, i, arg)
 			if !strings.EqualFold(targ, "bigiq") && !strings.EqualFold(targ, "big-iq") && !strings.EqualFold(targ, "bigip") && !strings.EqualFold(targ, "big-ip") && !strings.EqualFold(targ, "auto") {
@@ -2290,6 +2484,15 @@ func handlePull(ctx context.Context, args []string) {
 		}
 	}
 
+	if knownHostsPath != "" {
+		cleanKH, err := bigip.ValidateCredentialFilePath(knownHostsPath, "SSH known_hosts")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[ERROR] %v\n", err)
+			exitFunc(1)
+		}
+		knownHostsPath = cleanKH
+	}
+
 	if len(positional) < 2 {
 		printPullUsage()
 		exitFunc(1)
@@ -2302,20 +2505,27 @@ func handlePull(ctx context.Context, args []string) {
 	host := positional[0]
 	remoteFile := positional[1]
 
-	creds := resolveApplianceCreds(host, targetKind, user, certPath, certKeyPath, keyPath, method == "scp" || method == "ssh")
+	creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp" || method == "ssh")
 
-	executeDownloadFromAppliance(ctx, host, remoteFile, localDest, method, creds.User, port, creds.Identity, creds.TargetKind, creds.Cert, creds.Key)
+	executeDownloadFromApplianceWithKnownHosts(ctx, host, remoteFile, localDest, method, creds.User, port, creds.Identity, creds.KnownHosts, creds.TargetKind, creds.Cert, creds.Key)
 }
 
 func detectApplianceKind(ctx context.Context, host string, port int, user, pw string, pwBytes []byte, certPath, certKeyPath, fallbackKind string) string {
 	if pw != "" || len(pwBytes) > 0 || certPath != "" {
 		detectCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
+		var detectPwBytes []byte
+		if len(pwBytes) > 0 {
+			detectPwBytes = make([]byte, len(pwBytes))
+			copy(detectPwBytes, pwBytes)
+		}
 		c, err := bigip.NewClientWithOptions(bigip.ClientOptions{
 			Host:           host,
 			Port:           port,
 			Username:       user,
 			Password:       pw,
+			PasswordBytes:  detectPwBytes,
+			TargetType:     fallbackKind,
 			SkipTLSVerify:  true,
 			ClientCertPath: certPath,
 			ClientKeyPath:  certKeyPath,
@@ -2328,10 +2538,10 @@ func detectApplianceKind(ctx context.Context, host string, port int, user, pw st
 			}
 		}
 	}
-	if strings.EqualFold(fallbackKind, "BIG-IQ") {
+	if strings.EqualFold(fallbackKind, "BIG-IQ") || strings.EqualFold(fallbackKind, "bigiq") {
 		return "BIG-IQ"
 	}
-	if strings.EqualFold(fallbackKind, "BIG-IP") {
+	if strings.EqualFold(fallbackKind, "BIG-IP") || strings.EqualFold(fallbackKind, "bigip") {
 		return "BIG-IP"
 	}
 	return "Appliance"
@@ -2365,6 +2575,7 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 	method := "auto"
 	destPath := ""
 	keyPath := ""
+	knownHostsPath := ""
 	certPath := ""
 	certKeyPath := ""
 	keepRemote := false
@@ -2417,6 +2628,15 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 			i++
 		} else if strings.HasPrefix(arg, "--identity=") {
 			keyPath = strings.TrimPrefix(arg, "--identity=")
+		} else if arg == "--known-hosts" {
+			knownHostsPath = requireFlagValue(actionArgs, i, arg)
+			i++
+		} else if strings.HasPrefix(arg, "--known-hosts=") {
+			knownHostsPath = strings.TrimPrefix(arg, "--known-hosts=")
+			if knownHostsPath == "" {
+				fmt.Fprintf(os.Stderr, "[ERROR] Flag --known-hosts requires a value\n")
+				exitFunc(1)
+			}
 		} else if arg == "--cert" {
 			certPath = requireFlagValue(actionArgs, i, arg)
 			i++
@@ -2445,6 +2665,15 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 		}
 	}
 
+	if knownHostsPath != "" {
+		cleanKH, err := bigip.ValidateCredentialFilePath(knownHostsPath, "SSH known_hosts")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[ERROR] %v\n", err)
+			exitFunc(1)
+		}
+		knownHostsPath = cleanKH
+	}
+
 	method = strings.ToLower(strings.TrimSpace(method))
 	if method != "auto" && method != "icontrol" && method != "scp" && method != "ssh" {
 		fmt.Fprintf(os.Stderr, "[ERROR] Invalid method %q. Valid methods: 'auto', 'icontrol', 'scp'\n", method)
@@ -2462,7 +2691,7 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 		}
 		host := positional[0]
 
-		creds := resolveApplianceCreds(host, targetKind, user, certPath, certKeyPath, keyPath, method == "scp")
+		creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp")
 		targetKind = creds.TargetKind
 
 		pw := creds.Password
@@ -2497,6 +2726,7 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 			Username:       creds.User,
 			Password:       pw,
 			PasswordBytes:  pwBytes,
+			TargetType:     targetKind,
 			SkipTLSVerify:  true,
 			ClientCertPath: creds.Cert,
 			ClientKeyPath:  creds.Key,
@@ -2520,17 +2750,23 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 			if targetKind == "auto" {
 				targetKind = "Appliance"
 			}
+			// A device that answers but is not ready is a failed check, not a
+			// successful one: CheckReadyWithKind reports that as ("", nil), so
+			// without an explicit non-zero exit the command would report
+			// NOT READY and still exit 0, and scripts gating on `myf5 ready`
+			// would treat an unready appliance as ready.
 			fmt.Printf("%s at %s is NOT READY.\n", targetKind, host)
+			exitFunc(1)
 		}
 
 	case "info", "system-info", "sysinfo":
 		if len(positional) != 1 {
-			fmt.Fprintf(os.Stderr, "Usage: myf5 %s info <host | file.qkview> [--json] [--method auto|icontrol|ssh] [--user <user>] [--port <port>] [-i <key>] [--cert <cert>] [--cert-key <key>]\n", cmdName)
+			fmt.Fprintf(os.Stderr, "Usage: myf5 %s info <host | file.qkview> [--json] [--method auto|icontrol|ssh] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--cert <cert>] [--cert-key <key>]\n", cmdName)
 			exitFunc(1)
 		}
 		target := positional[0]
-		creds := resolveApplianceCreds(target, targetKind, user, certPath, certKeyPath, keyPath, method == "scp")
-		info := getSystemInfoTarget(ctx, target, creds.TargetKind, creds.User, port, creds.Identity, method, creds.Cert, creds.Key)
+		creds := resolveApplianceCredsWithKnownHosts(target, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp")
+		info := getSystemInfoTargetWithKnownHosts(ctx, target, creds.TargetKind, creds.User, port, creds.Identity, creds.KnownHosts, method, creds.Cert, creds.Key)
 		if jsonOutput {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
@@ -2543,12 +2779,12 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 
 	case "serial", "sn", "serialnumber":
 		if len(positional) != 1 {
-			fmt.Fprintf(os.Stderr, "Usage: myf5 %s serial <host | file.qkview> [--json] [--method auto|icontrol|ssh] [--user <user>] [--port <port>] [-i <key>] [--cert <cert>] [--cert-key <key>]\n", cmdName)
+			fmt.Fprintf(os.Stderr, "Usage: myf5 %s serial <host | file.qkview> [--json] [--method auto|icontrol|ssh] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--cert <cert>] [--cert-key <key>]\n", cmdName)
 			exitFunc(1)
 		}
 		target := positional[0]
-		creds := resolveApplianceCreds(target, targetKind, user, certPath, certKeyPath, keyPath, method == "scp")
-		info := getSystemInfoTarget(ctx, target, creds.TargetKind, creds.User, port, creds.Identity, method, creds.Cert, creds.Key)
+		creds := resolveApplianceCredsWithKnownHosts(target, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp")
+		info := getSystemInfoTargetWithKnownHosts(ctx, target, creds.TargetKind, creds.User, port, creds.Identity, creds.KnownHosts, method, creds.Cert, creds.Key)
 		sn := info.PreferredSerialNumber()
 		if jsonOutput {
 			res := map[string]string{
@@ -2572,30 +2808,25 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 		}
 	case "push", "upload":
 		if len(positional) != 2 {
-			fmt.Fprintf(os.Stderr, "Usage: myf5 %s push <host> <file> [--method auto|icontrol|scp] [--dest <dest>] [--apply-geoip] [--keep-extracted] [--user <user>] [--port <port>] [-i <key>] [--cert <cert>] [--cert-key <key>] [--json]\n", cmdName)
+			fmt.Fprintf(os.Stderr, "Usage: myf5 %s push <host> <file> [--method auto|icontrol|scp] [--dest <dest>] [--apply-geoip] [--keep-extracted] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--cert <cert>] [--cert-key <key>] [--json]\n", cmdName)
 			exitFunc(1)
 		}
 		host := positional[0]
 		localFile := positional[1]
-		creds := resolveApplianceCreds(host, targetKind, user, certPath, certKeyPath, keyPath, method == "scp")
-		executePushToAppliance(ctx, host, localFile, method, destPath, creds.User, port, creds.Identity, creds.TargetKind, creds.Cert, creds.Key, applyGeoIP, keepExtracted, jsonOutput)
+		creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp")
+		executePushToApplianceWithKnownHosts(ctx, host, localFile, method, destPath, creds.User, port, creds.Identity, creds.KnownHosts, creds.TargetKind, creds.Cert, creds.Key, applyGeoIP, keepExtracted, jsonOutput)
 
 	case "geoip":
 		if len(positional) != 2 {
-			fmt.Fprintf(os.Stderr, "Usage: myf5 %s geoip <host> <zip-path> [--method auto|icontrol|scp] [--dest <path>] [--keep-extracted] [--user <user>] [--port <port>] [-i <key>] [--cert <cert>] [--cert-key <key>] [--json]\n", cmdName)
+			fmt.Fprintf(os.Stderr, "Usage: myf5 %s geoip <host> <zip-path> [--method auto|icontrol|scp] [--dest <path>] [--keep-extracted] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--cert <cert>] [--cert-key <key>] [--json]\n", cmdName)
 			exitFunc(1)
 		}
 		host := positional[0]
 		zipTarget := positional[1]
 
-		creds := resolveApplianceCreds(host, targetKind, user, certPath, certKeyPath, keyPath, method == "scp")
+		creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp")
 
 		if creds.TargetKind == "auto" {
-			// Note: ApplyGeoIP will error out if it detects BIG-IQ, but we can do a quick check
-			// We can leave TargetKind as is; we will pass it.
-			// Let's pass "BIG-IP" if it's auto to bypass initial blocks in legacy logic,
-			// ApplyGeoIP will handle actual check. But ApplyGeoIP in geoip.go takes TargetType.
-			// We will just let ApplyGeoIP do its thing, or detect it.
 			if targetKind == "BIG-IQ" {
 				fmt.Fprintf(os.Stderr, "[ERROR] GeoIP database updates are only supported on BIG-IP appliances.\n")
 				exitFunc(1)
@@ -2607,7 +2838,7 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 
 		if fi, err := os.Stat(zipTarget); err == nil && !fi.IsDir() {
 			// Local file: push it to appliance and apply
-			executePushToAppliance(ctx, host, zipTarget, method, destPath, creds.User, port, creds.Identity, creds.TargetKind, creds.Cert, creds.Key, true, keepExtracted, jsonOutput)
+			executePushToApplianceWithKnownHosts(ctx, host, zipTarget, method, destPath, creds.User, port, creds.Identity, creds.KnownHosts, creds.TargetKind, creds.Cert, creds.Key, true, keepExtracted, jsonOutput)
 		} else {
 			// Remote file on appliance: apply directly
 			if err := bigip.ValidateRemoteAppliancePath(zipTarget); err != nil {
@@ -2634,27 +2865,36 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 				}
 			}
 
+			var pwBytes []byte
+			if pw != "" {
+				pwBytes = []byte(pw)
+			}
+
+			detectedKind := detectApplianceKind(ctx, host, port, creds.User, pw, pwBytes, creds.Cert, creds.Key, creds.TargetKind)
+			if strings.EqualFold(detectedKind, "BIG-IQ") {
+				auth.ZeroBytes(pwBytes)
+				fmt.Fprintf(os.Stderr, "[ERROR] Autodetected BIG-IQ appliance on %s: GeoIP database updates are only supported on BIG-IP appliances.\n", host)
+				exitFunc(1)
+			}
+
 			var spinner *progress.Spinner
 			if !jsonOutput {
 				spinner = progress.NewSpinner("Applying GeoIP updates on BIG-IP (extracting RPMs, updating data, loading tmsh)")
 				spinner.Start()
 			}
 
-			var pwBytes []byte
-			if pw != "" {
-				pwBytes = []byte(pw)
-			}
 			geoOpts := bigip.GeoIPOptions{
 				Port:           port,
 				Username:       creds.User,
 				Password:       pw,
 				PasswordBytes:  pwBytes,
 				IdentityFile:   creds.Identity,
+				KnownHostsPath: creds.KnownHosts,
 				ClientCertPath: creds.Cert,
 				ClientKeyPath:  creds.Key,
 				Method:         bigip.TransferMethod(method),
 				KeepExtracted:  keepExtracted,
-				TargetType:     creds.TargetKind,
+				TargetType:     detectedKind,
 			}
 			defer geoOpts.Zero()
 
@@ -2698,22 +2938,22 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 
 	case "download", "pull", "fetch":
 		if len(positional) != 2 {
-			fmt.Fprintf(os.Stderr, "Usage: myf5 %s download <host> <remote-file> [-o <dest>] [--method auto|icontrol|scp] [--user <user>] [--port <port>] [-i <key>] [--cert <cert>] [--cert-key <key>]\n", cmdName)
+			fmt.Fprintf(os.Stderr, "Usage: myf5 %s download <host> <remote-file> [-o <dest>] [--method auto|icontrol|scp] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--cert <cert>] [--cert-key <key>]\n", cmdName)
 			exitFunc(1)
 		}
 		host := positional[0]
 		remoteFile := positional[1]
-		creds := resolveApplianceCreds(host, targetKind, user, certPath, certKeyPath, keyPath, method == "scp")
-		executeDownloadFromAppliance(ctx, host, remoteFile, destPath, method, creds.User, port, creds.Identity, creds.TargetKind, creds.Cert, creds.Key)
+		creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp")
+		executeDownloadFromApplianceWithKnownHosts(ctx, host, remoteFile, destPath, method, creds.User, port, creds.Identity, creds.KnownHosts, creds.TargetKind, creds.Cert, creds.Key)
 
 	case "qkview":
 		if len(positional) != 1 {
-			fmt.Fprintf(os.Stderr, "Usage: myf5 %s qkview <host> [--method auto|icontrol|scp] [--dest <path>] [--user <user>] [--port <port>] [-i <key>] [--cert <cert>] [--cert-key <key>] [--keep-remote]\n", cmdName)
+			fmt.Fprintf(os.Stderr, "Usage: myf5 %s qkview <host> [--method auto|icontrol|scp] [--dest <path>] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--cert <cert>] [--cert-key <key>] [--keep-remote]\n", cmdName)
 			exitFunc(1)
 		}
 		host := positional[0]
 
-		creds := resolveApplianceCreds(host, targetKind, user, certPath, certKeyPath, keyPath, method == "scp" || method == "ssh")
+		creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp" || method == "ssh")
 		targetKind = creds.TargetKind
 
 		pw := creds.Password
@@ -2767,6 +3007,7 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 			PasswordBytes:  pwBytes,
 			Port:           port,
 			IdentityFile:   creds.Identity,
+			KnownHostsPath: creds.KnownHosts,
 			ClientCertPath: creds.Cert,
 			ClientKeyPath:  creds.Key,
 			Timeout:        30 * time.Second,
@@ -2861,6 +3102,10 @@ func hasDefaultSSHAuth() bool {
 }
 
 func getSystemInfoTarget(ctx context.Context, target, targetKind, user string, port int, keyPath, method, certPath, certKeyPath string) *bigip.SystemInfo {
+	return getSystemInfoTargetWithKnownHosts(ctx, target, targetKind, user, port, keyPath, "", method, certPath, certKeyPath)
+}
+
+func getSystemInfoTargetWithKnownHosts(ctx context.Context, target, targetKind, user string, port int, keyPath, knownHostsPath, method, certPath, certKeyPath string) *bigip.SystemInfo {
 	if fi, err := os.Stat(target); err == nil && !fi.IsDir() {
 		info, err := bigip.InspectQKView(target)
 		checkErr(ctx, err, fmt.Sprintf("Failed to inspect QKView %s", target))
@@ -2872,11 +3117,12 @@ func getSystemInfoTarget(ctx context.Context, target, targetKind, user string, p
 	}
 
 	host := target
-	creds := resolveApplianceCreds(host, targetKind, user, certPath, certKeyPath, keyPath, method == "scp" || method == "ssh")
+	creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp" || method == "ssh")
 	user = creds.User
 	certPath = creds.Cert
 	certKeyPath = creds.Key
 	keyPath = creds.Identity
+	knownHostsPath = creds.KnownHosts
 	targetKind = creds.TargetKind
 
 	pw := creds.Password
@@ -2907,21 +3153,38 @@ func getSystemInfoTarget(ctx context.Context, target, targetKind, user string, p
 		pwBytes = []byte(pw)
 	}
 
-	info, err := resolveApplianceSystemInfo(ctx, host, port, user, pw, pwBytes, keyPath, method, targetKind, certPath, certKeyPath)
+	info, err := resolveApplianceSystemInfoWithKnownHosts(ctx, host, port, user, pw, pwBytes, keyPath, knownHostsPath, method, targetKind, certPath, certKeyPath)
 	checkErr(ctx, err, fmt.Sprintf("Failed to retrieve system info from %s", host))
 	return info
 }
 
 func resolveApplianceSystemInfo(ctx context.Context, host string, port int, user, pw string, pwBytes []byte, keyPath, method, targetKind, certPath, certKeyPath string) (*bigip.SystemInfo, error) {
+	return resolveApplianceSystemInfoWithKnownHosts(ctx, host, port, user, pw, pwBytes, keyPath, "", method, targetKind, certPath, certKeyPath)
+}
+
+func resolveApplianceSystemInfoWithKnownHosts(ctx context.Context, host string, port int, user, pw string, pwBytes []byte, keyPath, knownHostsPath, method, targetKind, certPath, certKeyPath string) (*bigip.SystemInfo, error) {
+	copyBytes := func(src []byte) []byte {
+		if len(src) == 0 {
+			return nil
+		}
+		dst := make([]byte, len(src))
+		copy(dst, src)
+		return dst
+	}
+	if len(pwBytes) > 0 {
+		defer auth.ZeroBytes(pwBytes)
+	}
+
 	if method == "scp" || method == "ssh" {
 		opts := bigip.SCPOptions{
-			Host:          host,
-			Port:          port,
-			Username:      user,
-			Password:      pw,
-			PasswordBytes: pwBytes,
-			KeyPath:       keyPath,
-			Timeout:       30 * time.Second,
+			Host:           host,
+			Port:           port,
+			Username:       user,
+			Password:       pw,
+			PasswordBytes:  copyBytes(pwBytes),
+			KeyPath:        keyPath,
+			KnownHostsPath: knownHostsPath,
+			Timeout:        30 * time.Second,
 		}
 		defer opts.Zero()
 		return bigip.GetSystemInfoSSH(ctx, opts)
@@ -2932,7 +3195,8 @@ func resolveApplianceSystemInfo(ctx context.Context, host string, port int, user
 		Port:           port,
 		Username:       user,
 		Password:       pw,
-		PasswordBytes:  pwBytes,
+		PasswordBytes:  copyBytes(pwBytes),
+		TargetType:     targetKind,
 		SkipTLSVerify:  true,
 		ClientCertPath: certPath,
 		ClientKeyPath:  certKeyPath,
@@ -2959,13 +3223,14 @@ func resolveApplianceSystemInfo(ctx context.Context, host string, port int, user
 			sshPort = port
 		}
 		opts := bigip.SCPOptions{
-			Host:          host,
-			Port:          sshPort,
-			Username:      user,
-			Password:      pw,
-			PasswordBytes: pwBytes,
-			KeyPath:       keyPath,
-			Timeout:       30 * time.Second,
+			Host:           host,
+			Port:           sshPort,
+			Username:       user,
+			Password:       pw,
+			PasswordBytes:  copyBytes(pwBytes),
+			KeyPath:        keyPath,
+			KnownHostsPath: knownHostsPath,
+			Timeout:        30 * time.Second,
 		}
 		defer opts.Zero()
 		sshInfo, sshErr := bigip.GetSystemInfoSSH(ctx, opts)
@@ -2985,6 +3250,18 @@ func executePushToAppliance(
 	host, localPath, method, destPath, user string,
 	port int,
 	keyPath, targetKind, certPath, certKeyPath string,
+	applyGeoIP bool,
+	keepExtracted bool,
+	jsonOutput bool,
+) {
+	executePushToApplianceWithKnownHosts(ctx, host, localPath, method, destPath, user, port, keyPath, "", targetKind, certPath, certKeyPath, applyGeoIP, keepExtracted, jsonOutput)
+}
+
+func executePushToApplianceWithKnownHosts(
+	ctx context.Context,
+	host, localPath, method, destPath, user string,
+	port int,
+	keyPath, knownHostsPath, targetKind, certPath, certKeyPath string,
 	applyGeoIP bool,
 	keepExtracted bool,
 	jsonOutput bool,
@@ -3022,11 +3299,12 @@ func executePushToAppliance(
 	fileSize := stat.Size()
 	baseName := filepath.Base(localPath)
 
-	creds := resolveApplianceCreds(host, targetKind, user, certPath, certKeyPath, keyPath, method == "scp")
+	creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp")
 	user = creds.User
 	certPath = creds.Cert
 	certKeyPath = creds.Key
 	keyPath = creds.Identity
+	knownHostsPath = creds.KnownHosts
 	targetKind = creds.TargetKind
 	pw := creds.Password
 
@@ -3060,6 +3338,7 @@ func executePushToAppliance(
 
 	targetKind = detectApplianceKind(ctx, host, port, user, pw, pwBytes, certPath, certKeyPath, targetKind)
 	if applyGeoIP && strings.EqualFold(targetKind, "BIG-IQ") {
+		auth.ZeroBytes(pwBytes)
 		fmt.Fprintf(os.Stderr, "[ERROR] Autodetected BIG-IQ appliance on %s: GeoIP database updates are only supported on BIG-IP appliances.\n", host)
 		exitFunc(1)
 	}
@@ -3072,6 +3351,7 @@ func executePushToAppliance(
 		PasswordBytes:  pwBytes,
 		Port:           port,
 		IdentityFile:   keyPath,
+		KnownHostsPath: knownHostsPath,
 		ClientCertPath: certPath,
 		ClientKeyPath:  certKeyPath,
 		DestDir:        destPath,
@@ -3169,10 +3449,12 @@ func executePushToAppliance(
 		Password:       pw,
 		PasswordBytes:  geoPwBytes,
 		IdentityFile:   keyPath,
+		KnownHostsPath: knownHostsPath,
 		ClientCertPath: certPath,
 		ClientKeyPath:  certKeyPath,
 		Method:         bigip.TransferMethod(method),
 		KeepExtracted:  keepExtracted,
+		TargetType:     targetKind,
 	}
 	defer geoOpts.Zero()
 
@@ -3222,6 +3504,15 @@ func executeDownloadFromAppliance(
 	port int,
 	keyPath, targetKind, certPath, certKeyPath string,
 ) {
+	executeDownloadFromApplianceWithKnownHosts(ctx, host, remotePath, localDest, method, user, port, keyPath, "", targetKind, certPath, certKeyPath)
+}
+
+func executeDownloadFromApplianceWithKnownHosts(
+	ctx context.Context,
+	host, remotePath, localDest, method, user string,
+	port int,
+	keyPath, knownHostsPath, targetKind, certPath, certKeyPath string,
+) {
 	if targetKind == "" {
 		targetKind = "BIG-IP"
 	}
@@ -3250,11 +3541,12 @@ func executeDownloadFromAppliance(
 		localDest = filepath.Join(getDefaultDownloadsDir(), base)
 	}
 
-	creds := resolveApplianceCreds(host, targetKind, user, certPath, certKeyPath, keyPath, method == "scp")
+	creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp")
 	user = creds.User
 	certPath = creds.Cert
 	certKeyPath = creds.Key
 	keyPath = creds.Identity
+	knownHostsPath = creds.KnownHosts
 	targetKind = creds.TargetKind
 	pw := creds.Password
 
@@ -3296,6 +3588,7 @@ func executeDownloadFromAppliance(
 		PasswordBytes:  pwBytes,
 		Port:           port,
 		IdentityFile:   keyPath,
+		KnownHostsPath: knownHostsPath,
 		ClientCertPath: certPath,
 		ClientKeyPath:  certKeyPath,
 		Timeout:        30 * time.Second,
