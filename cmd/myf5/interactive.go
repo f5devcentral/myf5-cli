@@ -218,6 +218,7 @@ func completeLine(line string, pos int) (string, int, bool) {
 			"ihealth",
 			"bigip",
 			"bigiq",
+			"f5os",
 			"push",
 			"pull",
 			"geoip",
@@ -261,6 +262,13 @@ func completeLine(line string, pos int) (string, int, bool) {
 				"ready", "info", "serial", "qkview", "push", "download",
 				"--proxy", "--method", "--user", "--port", "--dest", "-i", "--known-hosts",
 				"--cert", "--cert-key", "--keep-remote", "--json",
+			}
+		case "f5os":
+			candidates = []string{
+				"ready", "info", "serial", "qkview", "push", "pull", "ls",
+				"--proxy", "--method", "--user", "--port", "--ssh-port", "--dest", "-o",
+				"--filename", "--exclude-cores", "--max-file-size", "--keep-remote", "--list", "--images",
+				"-i", "--known-hosts", "--ca-cert", "--tls-pin", "--cert", "--cert-key", "--insecure", "--json",
 			}
 		case "push":
 			candidates = []string{

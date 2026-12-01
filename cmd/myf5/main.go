@@ -155,6 +155,8 @@ func executeSubcommand(ctx context.Context, subcommand string, args []string) {
 		handleIHealth(ctx, args)
 	case "bigip", "bigiq", "appliance", "device":
 		handleAppliance(ctx, subcommand, args)
+	case "f5os":
+		handleF5OS(ctx, args)
 	case "ready", "info", "sysinfo", "system-info", "serial", "sn", "serialnumber", "qkview", "geoip":
 		handleAppliance(ctx, "auto", append([]string{subcommand}, args...))
 	case "push", "upload":
@@ -214,6 +216,8 @@ func printCommandHelp(subcommand string) {
 		printApplianceUsage("BIG-IP")
 	case "bigiq":
 		printApplianceUsage("BIG-IQ")
+	case "f5os":
+		printF5OSUsage()
 	case "push":
 		printPushUsage()
 	case "pull", "fetch":
@@ -449,6 +453,7 @@ COMMANDS:
     ihealth      Upload and inspect QKView diagnostic bundles on iHealth
     bigip        Manage BIG-IP TMOS appliances (ready check, info, serial, QKView generation, push, download)
     bigiq        Manage BIG-IQ appliances (ready check, info, serial, QKView generation, push, download)
+    f5os         Manage F5OS appliances — rSeries & VELOS (ready, info, serial, qkview, push, pull, ls)
     push         Push software downloads or files to BIG-IP / BIG-IQ (auto failover)
     pull         Download files from BIG-IP / BIG-IQ (auto failover)
     geoip        Apply GeoIP database package to BIG-IP appliance (alias: bigip geoip)
@@ -2509,12 +2514,17 @@ func detectApplianceKind(ctx context.Context, host string, port int, user, pw st
 	if pw != "" || len(pwBytes) > 0 || certPath != "" {
 		detectCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
+		var detectPwBytes []byte
+		if len(pwBytes) > 0 {
+			detectPwBytes = make([]byte, len(pwBytes))
+			copy(detectPwBytes, pwBytes)
+		}
 		c, err := bigip.NewClientWithOptions(bigip.ClientOptions{
 			Host:           host,
 			Port:           port,
 			Username:       user,
 			Password:       pw,
-			PasswordBytes:  pwBytes,
+			PasswordBytes:  detectPwBytes,
 			TargetType:     fallbackKind,
 			SkipTLSVerify:  true,
 			ClientCertPath: certPath,
@@ -2855,16 +2865,24 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 				}
 			}
 
+			var pwBytes []byte
+			if pw != "" {
+				pwBytes = []byte(pw)
+			}
+
+			detectedKind := detectApplianceKind(ctx, host, port, creds.User, pw, pwBytes, creds.Cert, creds.Key, creds.TargetKind)
+			if strings.EqualFold(detectedKind, "BIG-IQ") {
+				auth.ZeroBytes(pwBytes)
+				fmt.Fprintf(os.Stderr, "[ERROR] Autodetected BIG-IQ appliance on %s: GeoIP database updates are only supported on BIG-IP appliances.\n", host)
+				exitFunc(1)
+			}
+
 			var spinner *progress.Spinner
 			if !jsonOutput {
 				spinner = progress.NewSpinner("Applying GeoIP updates on BIG-IP (extracting RPMs, updating data, loading tmsh)")
 				spinner.Start()
 			}
 
-			var pwBytes []byte
-			if pw != "" {
-				pwBytes = []byte(pw)
-			}
 			geoOpts := bigip.GeoIPOptions{
 				Port:           port,
 				Username:       creds.User,
@@ -2876,7 +2894,7 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 				ClientKeyPath:  creds.Key,
 				Method:         bigip.TransferMethod(method),
 				KeepExtracted:  keepExtracted,
-				TargetType:     creds.TargetKind,
+				TargetType:     detectedKind,
 			}
 			defer geoOpts.Zero()
 
@@ -3145,13 +3163,25 @@ func resolveApplianceSystemInfo(ctx context.Context, host string, port int, user
 }
 
 func resolveApplianceSystemInfoWithKnownHosts(ctx context.Context, host string, port int, user, pw string, pwBytes []byte, keyPath, knownHostsPath, method, targetKind, certPath, certKeyPath string) (*bigip.SystemInfo, error) {
+	copyBytes := func(src []byte) []byte {
+		if len(src) == 0 {
+			return nil
+		}
+		dst := make([]byte, len(src))
+		copy(dst, src)
+		return dst
+	}
+	if len(pwBytes) > 0 {
+		defer auth.ZeroBytes(pwBytes)
+	}
+
 	if method == "scp" || method == "ssh" {
 		opts := bigip.SCPOptions{
 			Host:           host,
 			Port:           port,
 			Username:       user,
 			Password:       pw,
-			PasswordBytes:  pwBytes,
+			PasswordBytes:  copyBytes(pwBytes),
 			KeyPath:        keyPath,
 			KnownHostsPath: knownHostsPath,
 			Timeout:        30 * time.Second,
@@ -3165,7 +3195,7 @@ func resolveApplianceSystemInfoWithKnownHosts(ctx context.Context, host string, 
 		Port:           port,
 		Username:       user,
 		Password:       pw,
-		PasswordBytes:  pwBytes,
+		PasswordBytes:  copyBytes(pwBytes),
 		TargetType:     targetKind,
 		SkipTLSVerify:  true,
 		ClientCertPath: certPath,
@@ -3197,7 +3227,7 @@ func resolveApplianceSystemInfoWithKnownHosts(ctx context.Context, host string, 
 			Port:           sshPort,
 			Username:       user,
 			Password:       pw,
-			PasswordBytes:  pwBytes,
+			PasswordBytes:  copyBytes(pwBytes),
 			KeyPath:        keyPath,
 			KnownHostsPath: knownHostsPath,
 			Timeout:        30 * time.Second,
@@ -3308,6 +3338,7 @@ func executePushToApplianceWithKnownHosts(
 
 	targetKind = detectApplianceKind(ctx, host, port, user, pw, pwBytes, certPath, certKeyPath, targetKind)
 	if applyGeoIP && strings.EqualFold(targetKind, "BIG-IQ") {
+		auth.ZeroBytes(pwBytes)
 		fmt.Fprintf(os.Stderr, "[ERROR] Autodetected BIG-IQ appliance on %s: GeoIP database updates are only supported on BIG-IP appliances.\n", host)
 		exitFunc(1)
 	}

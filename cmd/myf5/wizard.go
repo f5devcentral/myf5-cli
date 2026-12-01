@@ -9,14 +9,19 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"myf5-cli/pkg/auth"
 	"myf5-cli/pkg/bigip"
 	"myf5-cli/pkg/cases"
+	"myf5-cli/pkg/f5os"
 )
 
 // CaseWizardOptions holds pre-populated defaults for the support case wizard.
@@ -37,17 +42,283 @@ type CaseWizardOptions struct {
 	CustomerTicketNumber string
 }
 
+// Injectable fetchers for Step 1 live appliance auto-detection (overridden in unit tests).
+var (
+	wizardFetchBIGIPInfo = func(ctx context.Context, host, user string, pwBytes []byte, keyPath, knownHosts, method string) (*bigip.SystemInfo, error) {
+		if fi, err := os.Stat(host); err == nil && !fi.IsDir() {
+			return bigip.InspectQKView(host)
+		}
+		pw := ""
+		if len(pwBytes) > 0 {
+			pw = string(pwBytes)
+		}
+		return resolveApplianceSystemInfoWithKnownHosts(ctx, host, 0, user, pw, cloneSecretBytes(pwBytes), keyPath, knownHosts, method, "auto", "", "")
+	}
+	wizardFetchF5OSInfo = func(ctx context.Context, host, user string, pwBytes []byte, keyPath, knownHosts, tlsPin, caCert, method string, insecure bool) (*f5os.SystemInfo, error) {
+		creds := resolveF5OSCreds(user, 0, 0, keyPath, knownHosts, caCert, tlsPin, "", "")
+		if len(pwBytes) > 0 {
+			creds.Password = string(pwBytes)
+		}
+		return fetchF5OSSystemInfo(ctx, host, creds, pwBytes, method, insecure)
+	}
+)
+
 // detectSystemTimezone returns an F5-compatible timezone string, e.g. "(GMT -05:00) EST".
 func detectSystemTimezone() string {
 	zoneName, offsetSecs := time.Now().Zone()
 	hours := offsetSecs / 3600
 	mins := (offsetSecs % 3600) / 60
+	if mins < 0 {
+		mins = -mins
+	}
 	sign := "+"
-	if hours < 0 {
+	if offsetSecs < 0 {
 		sign = "-"
-		hours = -hours
+		if hours < 0 {
+			hours = -hours
+		}
 	}
 	return fmt.Sprintf("(GMT %s%02d:%02d) %s", sign, hours, mins, zoneName)
+}
+
+// sanitizeDefaultsAgainstSchema clears any pre-populated wizard default that is not present in
+// the discovered MyF5 payload schema, ensuring the wizard never offers an invalid default value.
+func sanitizeDefaultsAgainstSchema(opts *CaseWizardOptions, schema *cases.CaseMetadataSchema) {
+	if opts == nil || schema == nil {
+		return
+	}
+
+	if len(schema.ProductFamilies) > 0 {
+		if canonFam, ok := schema.HasProductFamily(opts.ProductFamily); ok {
+			opts.ProductFamily = canonFam
+		} else {
+			opts.ProductFamily = ""
+			opts.Product = ""
+			opts.Version = ""
+		}
+	}
+
+	if opts.ProductFamily != "" {
+		prods := schema.ProductsFor(opts.ProductFamily)
+		if len(prods) > 0 {
+			if canonProd, ok := schema.HasProduct(opts.ProductFamily, opts.Product); ok {
+				opts.Product = canonProd
+			} else {
+				opts.Product = ""
+				opts.Version = ""
+			}
+		}
+	} else if len(schema.ProductFamilies) > 0 {
+		opts.Product = ""
+		opts.Version = ""
+	}
+
+	if opts.ProductFamily != "" && opts.Product != "" {
+		vers := schema.VersionsFor(opts.ProductFamily, opts.Product)
+		if len(vers) > 0 {
+			if canonVer, ok := schema.HasVersion(opts.ProductFamily, opts.Product, opts.Version); ok {
+				opts.Version = canonVer
+			} else if stripped := f5os.StripBuildSuffix(opts.Version); stripped != opts.Version {
+				if canonVer, ok := schema.HasVersion(opts.ProductFamily, opts.Product, stripped); ok {
+					opts.Version = canonVer
+				} else {
+					opts.Version = ""
+				}
+			} else {
+				opts.Version = ""
+			}
+		}
+	} else if len(schema.ProductFamilies) > 0 {
+		opts.Version = ""
+	}
+
+	if len(schema.Priorities) > 0 {
+		if canonPrio, ok := schema.HasPriority(opts.Priority); ok {
+			opts.Priority = canonPrio
+		} else {
+			opts.Priority = ""
+		}
+	}
+
+	if len(schema.ReasonsForContact) > 0 {
+		if canonReason, ok := schema.HasReasonForContact(opts.ReasonForContact); ok {
+			opts.ReasonForContact = canonReason
+		} else {
+			opts.ReasonForContact = ""
+		}
+	}
+
+	if len(schema.PreferredContactMethods) > 0 {
+		if canonMethod, ok := schema.HasContactMethod(opts.ContactMethod); ok {
+			opts.ContactMethod = canonMethod
+		} else {
+			opts.ContactMethod = ""
+		}
+	}
+
+	if len(schema.TimeZones) > 0 {
+		if canonTZ, ok := schema.HasTimeZone(opts.Timezone); ok {
+			opts.Timezone = canonTZ
+		} else {
+			opts.Timezone = schema.MatchSystemTimeZone(time.Now())
+		}
+	}
+}
+
+// mapBIGIPProductCandidate derives a single valid MyF5 product name (e.g. "BIG-IP LTM", "BIG-IQ")
+// from discovered appliance metadata. It NEVER synthesizes hardware platform names like "BIG-IP Z100".
+func mapBIGIPProductCandidate(info *bigip.SystemInfo, schema *cases.CaseMetadataSchema) (string, string) {
+	if info == nil {
+		return "", ""
+	}
+	family := "BIG-IP"
+	if info.IsBIGIQ() {
+		return family, "BIG-IQ"
+	}
+
+	moduleMap := map[string]string{
+		"ltm":   "BIG-IP LTM",
+		"gtm":   "BIG-IP DNS",
+		"dns":   "BIG-IP DNS",
+		"apm":   "BIG-IP APM",
+		"asm":   "BIG-IP ASM",
+		"awaf":  "BIG-IP Advanced WAF",
+		"afm":   "BIG-IP AFM",
+		"cgnat": "BIG-IP CGNAT",
+		"lc":    "BIG-IP LC",
+		"pem":   "BIG-IP PEM",
+		"sslo":  "BIG-IP SSLO",
+		"avr":   "BIG-IP AVR",
+		"fps":   "BIG-IP FPS",
+		"ilx":   "BIG-IP LTM",
+	}
+
+	// Prefer a concrete provisioned module present in the schema (if discovered).
+	modNames := make([]string, 0, len(info.ProvisionedModules))
+	for mod, level := range info.ProvisionedModules {
+		lvl := strings.ToLower(strings.TrimSpace(level))
+		if lvl == "" || lvl == "none" {
+			continue
+		}
+		modNames = append(modNames, strings.ToLower(strings.TrimSpace(mod)))
+	}
+	sort.Strings(modNames)
+
+	var firstMapped string
+	for _, mod := range modNames {
+		if prod, ok := moduleMap[mod]; ok {
+			if firstMapped == "" {
+				firstMapped = prod
+			}
+			if schema != nil {
+				if canon, valid := schema.HasProduct(family, prod); valid {
+					return family, canon
+				}
+			}
+		}
+	}
+	if firstMapped != "" {
+		return family, firstMapped
+	}
+
+	// Fall back to CaseAttributes["product"] only if it is not a slash-joined list and matches schema (when discovered).
+	if p := strings.TrimSpace(info.CaseAttributes["product"]); p != "" && !strings.Contains(p, "/") {
+		if schema != nil {
+			if canon, valid := schema.HasProduct(family, p); valid {
+				return family, canon
+			}
+			return family, ""
+		}
+		return family, p
+	}
+	return family, ""
+}
+
+// applyBIGIPSystemInfoToWizard populates wizard options from a discovered BIG-IP/BIG-IQ SystemInfo
+// and strictly validates all defaults against the discovered MyF5 schema (if available).
+func applyBIGIPSystemInfoToWizard(info *bigip.SystemInfo, opts *CaseWizardOptions, schema *cases.CaseMetadataSchema) {
+	if info == nil || opts == nil {
+		return
+	}
+	info.PopulateCaseAttributes()
+	if sn := info.PreferredSerialNumber(); sn != "" {
+		opts.SerialNumber = sn
+	}
+	if info.Version != "" {
+		opts.Version = info.Version
+	}
+	if info.Hostname != "" {
+		opts.Hostname = info.Hostname
+	}
+	fam, prod := mapBIGIPProductCandidate(info, schema)
+	opts.ProductFamily = fam
+	opts.Product = prod
+	sanitizeDefaultsAgainstSchema(opts, schema)
+}
+
+// applyF5OSSystemInfoToWizard populates wizard options from a discovered F5OS SystemInfo
+// and strictly validates all defaults against the discovered MyF5 schema (if available).
+func applyF5OSSystemInfoToWizard(info *f5os.SystemInfo, opts *CaseWizardOptions, schema *cases.CaseMetadataSchema) {
+	if info == nil || opts == nil {
+		return
+	}
+	info.PopulateCaseAttributes()
+	opts.ProductFamily = "BIG-IP"
+	opts.Product = "F5OS"
+	if info.Version != "" {
+		opts.Version = f5os.StripBuildSuffix(info.Version)
+	}
+	if sn := info.PreferredSerialNumber(); sn != "" {
+		opts.SerialNumber = sn
+	}
+	if hn := info.PreferredHostname(); hn != "" {
+		opts.Hostname = hn
+	}
+	sanitizeDefaultsAgainstSchema(opts, schema)
+}
+
+func expandHomePath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+// promptWizardSecret prompts for a password without echoing when reading from a live terminal TTY,
+// or reads a trimmed line from reader in non-TTY / test mode. Returns a []byte buffer the caller must zero.
+func promptWizardSecret(reader *bufio.Reader, in io.Reader, out io.Writer, prompt string, hasEnvFallback bool) ([]byte, error) {
+	if hasEnvFallback {
+		fmt.Fprintf(out, "%s (press Enter to use env var): ", prompt)
+	} else {
+		fmt.Fprintf(out, "%s: ", prompt)
+	}
+	if f, ok := in.(*os.File); ok && isTerminalFunc(int(f.Fd())) {
+		b, err := term.ReadPassword(int(f.Fd()))
+		fmt.Fprintln(out)
+		if err != nil {
+			return nil, err
+		}
+		trimmed := strings.TrimRight(string(b), "\r\n")
+		auth.ZeroBytes(b)
+		if trimmed == "" {
+			return nil, nil
+		}
+		return []byte(trimmed), nil
+	}
+	val, err := readWizardLine(reader)
+	if err != nil {
+		return nil, err
+	}
+	if val == "" {
+		return nil, nil
+	}
+	return []byte(val), nil
 }
 
 // readWizardLine reads a trimmed line from reader.
@@ -186,14 +457,6 @@ func editInExternalEditor(initialContent string) (string, error) {
 }
 
 // promptMultilineBuffer provides an interactive multiline buffer editor.
-// It prevents accidental loss from premature Enter presses and supports:
-//   - Line numbers [1], [2], ...
-//   - ':undo' or ':u' to remove the last line
-//   - ':show' or ':p' to display the buffer contents
-//   - ':edit' or ':e' to open the buffer in an external editor ($EDITOR / nano / vim)
-//   - ':clear' or ':c' to wipe the buffer
-//   - ':back' or ':b' to cancel buffer entry and return ErrWizardBack
-//   - '.' on a blank line, or ':done' to finish input
 func promptMultilineBuffer(reader *bufio.Reader, out io.Writer, title string, initialText string) (string, error) {
 	fmt.Fprintf(out, "\n--- %s ---\n", title)
 	fmt.Fprintln(out, "Enter notes/description line by line.")
@@ -288,12 +551,7 @@ finish:
 	return content, nil
 }
 
-// promptMultilineDescription provides robust description input:
-// - Direct single-line input
-// - Pressing Enter reuses default (e.g. Subject)
-// - Entering ':m' launches the interactive multiline buffer editor (with undo, preview, clear)
-// - Entering ':e' launches the user's system text editor ($EDITOR / notepad)
-// - Entering ':b' or ':back' returns ErrWizardBack to return to previous field
+// promptMultilineDescription provides robust description input.
 func promptMultilineDescription(reader *bufio.Reader, out io.Writer, def string) (string, error) {
 	fmt.Fprintln(out, "Detailed Problem Description:")
 	fmt.Fprintln(out, "  (Type description, ':m' for multiline buffer, ':e' for editor, ':b' for back, or Enter to reuse default)")
@@ -357,17 +615,206 @@ func promptMultilineDescription(reader *bufio.Reader, out io.Writer, def string)
 	return trimmed, nil
 }
 
+func wizardReasonOptions(schema *cases.CaseMetadataSchema) []string {
+	if schema != nil && len(schema.ReasonsForContact) > 0 {
+		return schema.ReasonsForContact
+	}
+	return cases.DefaultReasonsForContact
+}
+
+func wizardContactMethodHint(schema *cases.CaseMetadataSchema) string {
+	methods := cases.DefaultPreferredContactMethods
+	if schema != nil && len(schema.PreferredContactMethods) > 0 {
+		methods = schema.PreferredContactMethods
+	}
+	return fmt.Sprintf("Preferred Contact Method (%s)", strings.Join(methods, ", "))
+}
+
+func wizardFamilyPromptLabel(schema *cases.CaseMetadataSchema) string {
+	if schema != nil && len(schema.ProductFamilies) > 0 {
+		return fmt.Sprintf("Product Family (%s)", strings.Join(schema.ProductFamilies, ", "))
+	}
+	return "Product Family (e.g. BIG-IP, NGINX, Aspen Mesh, AI Security)"
+}
+
+func wizardProductPromptLabel(schema *cases.CaseMetadataSchema, family string) string {
+	if schema != nil {
+		prods := schema.ProductsFor(family)
+		if len(prods) > 0 {
+			sample := prods
+			suffix := ""
+			if len(sample) > 5 {
+				sample = sample[:5]
+				suffix = ", ..."
+			}
+			return fmt.Sprintf("Product Name (e.g. %s%s)", strings.Join(sample, ", "), suffix)
+		}
+	}
+	return "Product Name (e.g. BIG-IP LTM, BIG-IP DNS, BIG-IQ, F5OS)"
+}
+
+func promptPriorityField(reader *bufio.Reader, out io.Writer, opts *CaseWizardOptions, schema *cases.CaseMetadataSchema) error {
+	var prioItems []SelectItem
+	defPrio := ""
+	if schema != nil && len(schema.Priorities) > 0 {
+		for idx, p := range schema.Priorities {
+			id := strconv.Itoa(idx + 1)
+			prioItems = append(prioItems, SelectItem{ID: id, Title: p})
+			if strings.EqualFold(opts.Priority, p) {
+				defPrio = id
+			}
+		}
+	} else {
+		prioItems = []SelectItem{
+			{ID: "1", Title: "1 - Site Down", Description: "Critical: production network down / business halt"},
+			{ID: "2", Title: "2 - Site At Risk", Description: "High: redundant pair failed / imminent outage"},
+			{ID: "3", Title: "3 - Performance Degraded", Description: "Medium: degraded throughput / viable workaround"},
+			{ID: "4", Title: "4 - General Assistance", Description: "Low: questions / non-urgent config help"},
+		}
+		defPrio = "4"
+		switch opts.Priority {
+		case cases.PrioritySiteDown:
+			defPrio = "1"
+		case cases.PrioritySiteAtRisk:
+			defPrio = "2"
+		case cases.PriorityPerformanceDegraded:
+			defPrio = "3"
+		case cases.PriorityGeneralAssistance:
+			defPrio = "4"
+		}
+	}
+
+	prompt := fmt.Sprintf("Select Priority [1-%d]", len(prioItems))
+	prioChoice, err := selectNavField(reader, nil, out, "Select Case Priority:", prompt, prioItems, defPrio)
+	if err != nil {
+		return err
+	}
+
+	if schema != nil && len(schema.Priorities) > 0 {
+		if idx, aErr := strconv.Atoi(strings.TrimSpace(prioChoice)); aErr == nil && idx >= 1 && idx <= len(schema.Priorities) {
+			opts.Priority = schema.Priorities[idx-1]
+			return nil
+		}
+		if canon, ok := schema.HasPriority(prioChoice); ok {
+			opts.Priority = canon
+			return nil
+		}
+		if strings.TrimSpace(prioChoice) != "" {
+			opts.Priority = prioChoice
+		}
+		return nil
+	}
+
+	switch prioChoice {
+	case "1":
+		opts.Priority = cases.PrioritySiteDown
+	case "2":
+		opts.Priority = cases.PrioritySiteAtRisk
+	case "3":
+		opts.Priority = cases.PriorityPerformanceDegraded
+	case "4":
+		opts.Priority = cases.PriorityGeneralAssistance
+	default:
+		if strings.TrimSpace(prioChoice) != "" {
+			opts.Priority = prioChoice
+		}
+	}
+	return nil
+}
+
+func promptReasonField(reader *bufio.Reader, out io.Writer, opts *CaseWizardOptions, schema *cases.CaseMetadataSchema) error {
+	reasons := wizardReasonOptions(schema)
+	reasonItems := make([]SelectItem, 0, len(reasons))
+	defReason := ""
+	for idx, r := range reasons {
+		id := strconv.Itoa(idx + 1)
+		reasonItems = append(reasonItems, SelectItem{ID: id, Title: r})
+		if strings.EqualFold(opts.ReasonForContact, r) {
+			defReason = id
+		}
+	}
+	if defReason == "" && schema == nil && len(reasonItems) > 0 {
+		defReason = "1"
+	}
+
+	prompt := fmt.Sprintf("Select Reason [1-%d]", len(reasonItems))
+	choice, err := selectNavField(reader, nil, out, "Select Reason for Contact:", prompt, reasonItems, defReason)
+	if err != nil {
+		return err
+	}
+	if idx, aErr := strconv.Atoi(strings.TrimSpace(choice)); aErr == nil && idx >= 1 && idx <= len(reasons) {
+		opts.ReasonForContact = reasons[idx-1]
+		return nil
+	}
+	if schema != nil {
+		if canon, ok := schema.HasReasonForContact(choice); ok {
+			opts.ReasonForContact = canon
+			return nil
+		}
+	}
+	if strings.TrimSpace(choice) != "" {
+		opts.ReasonForContact = choice
+	}
+	return nil
+}
+
 // editWizardField allows re-editing any individual field without restarting the wizard.
 func editWizardField(reader *bufio.Reader, out io.Writer, fieldNum int, opts *CaseWizardOptions) error {
+	return editWizardFieldWithSchema(reader, out, fieldNum, opts, nil)
+}
+
+func editWizardFieldWithSchema(reader *bufio.Reader, out io.Writer, fieldNum int, opts *CaseWizardOptions, schema *cases.CaseMetadataSchema) error {
 	var err error
 	switch fieldNum {
 	case 1:
-		opts.ProductFamily, err = promptRequiredNavField(reader, out, "Product Family (e.g. BIG-IP, BIG-IQ, NGINX)", opts.ProductFamily)
+		prevFam := opts.ProductFamily
+		famDef := opts.ProductFamily
+		if schema != nil {
+			if canon, ok := schema.HasProductFamily(famDef); ok {
+				famDef = canon
+			} else {
+				famDef = ""
+			}
+		}
+		opts.ProductFamily, err = promptRequiredNavField(reader, out, wizardFamilyPromptLabel(schema), famDef)
+		if err == nil && schema != nil {
+			if canon, ok := schema.HasProductFamily(opts.ProductFamily); ok {
+				opts.ProductFamily = canon
+			}
+			if !strings.EqualFold(prevFam, opts.ProductFamily) {
+				sanitizeDefaultsAgainstSchema(opts, schema)
+			}
+		}
 	case 2:
-		opts.Product, err = promptRequiredNavField(reader, out, "Product Name (e.g. BIG-IP LTM, BIG-IP DNS)", opts.Product)
+		prevProd := opts.Product
+		prodDef := opts.Product
+		if schema != nil {
+			if canon, ok := schema.HasProduct(opts.ProductFamily, prodDef); ok {
+				prodDef = canon
+			} else {
+				prodDef = ""
+			}
+		}
+		opts.Product, err = promptRequiredNavField(reader, out, wizardProductPromptLabel(schema, opts.ProductFamily), prodDef)
+		if err == nil && schema != nil {
+			if canon, ok := schema.HasProduct(opts.ProductFamily, opts.Product); ok {
+				opts.Product = canon
+			}
+			if !strings.EqualFold(prevProd, opts.Product) {
+				sanitizeDefaultsAgainstSchema(opts, schema)
+			}
+		}
 	case 3:
-		opts.Version, err = promptRequiredNavField(reader, out, "Product Version (e.g. 17.5.1)", opts.Version)
-		if err == nil && (strings.EqualFold(opts.ProductFamily, "BIG-IP") || strings.Contains(strings.ToUpper(opts.Product), "BIG-IP")) {
+		verDef := opts.Version
+		if schema != nil && len(schema.VersionsFor(opts.ProductFamily, opts.Product)) > 0 {
+			if canon, ok := schema.HasVersion(opts.ProductFamily, opts.Product, verDef); ok {
+				verDef = canon
+			} else {
+				verDef = ""
+			}
+		}
+		opts.Version, err = promptRequiredNavField(reader, out, "Product Version (e.g. 17.5.1)", verDef)
+		if err == nil && (strings.EqualFold(opts.ProductFamily, "BIG-IP") || strings.Contains(strings.ToUpper(opts.Product), "BIG-IP")) && !strings.EqualFold(opts.Product, "F5OS") && !strings.EqualFold(opts.Product, "BIG-IQ") {
 			lc := bigip.EvaluateLifecycle(opts.Version, opts.Product, time.Now())
 			if len(lc.Warnings) > 0 {
 				fmt.Fprintln(out)
@@ -388,88 +835,9 @@ func editWizardField(reader *bufio.Reader, out io.Writer, fieldNum int, opts *Ca
 			opts.SerialNumber, err = promptRequiredNavField(reader, out, "Serial Number or RegKey (last 7 chars)", opts.SerialNumber)
 		}
 	case 5:
-		prioItems := []SelectItem{
-			{ID: "1", Title: "1 - Site Down", Description: "Critical: production network down / business halt"},
-			{ID: "2", Title: "2 - Site At Risk", Description: "High: redundant pair failed / imminent outage"},
-			{ID: "3", Title: "3 - Performance Degraded", Description: "Medium: degraded throughput / viable workaround"},
-			{ID: "4", Title: "4 - General Assistance", Description: "Low: questions / non-urgent config help"},
-		}
-		defPrio := "4"
-		switch opts.Priority {
-		case cases.PrioritySiteDown:
-			defPrio = "1"
-		case cases.PrioritySiteAtRisk:
-			defPrio = "2"
-		case cases.PriorityPerformanceDegraded:
-			defPrio = "3"
-		case cases.PriorityGeneralAssistance:
-			defPrio = "4"
-		}
-		prioChoice, pErr := selectNavField(reader, nil, out, "Select Case Priority:", "Select Priority [1-4]", prioItems, defPrio)
-		if pErr != nil {
-			if errors.Is(pErr, ErrWizardBack) {
-				return nil
-			}
-			return pErr
-		}
-		switch prioChoice {
-		case "1":
-			opts.Priority = cases.PrioritySiteDown
-		case "2":
-			opts.Priority = cases.PrioritySiteAtRisk
-		case "3":
-			opts.Priority = cases.PriorityPerformanceDegraded
-		case "4":
-			opts.Priority = cases.PriorityGeneralAssistance
-		default:
-			if strings.TrimSpace(prioChoice) != "" {
-				opts.Priority = prioChoice
-			}
-		}
+		err = promptPriorityField(reader, out, opts, schema)
 	case 6:
-		reasonItems := []SelectItem{
-			{ID: "1", Title: "General Problem"},
-			{ID: "2", Title: "Configuration Assistance"},
-			{ID: "3", Title: "Software Bug / Issue"},
-			{ID: "4", Title: "Hardware Issue"},
-			{ID: "5", Title: "Upgrade Assistance"},
-		}
-		defReason := "1"
-		switch opts.ReasonForContact {
-		case "General Problem":
-			defReason = "1"
-		case "Configuration Assistance":
-			defReason = "2"
-		case "Software Bug":
-			defReason = "3"
-		case "Hardware Issue":
-			defReason = "4"
-		case "Upgrade Assistance":
-			defReason = "5"
-		}
-		reasonChoice, rErr := selectNavField(reader, nil, out, "Select Reason for Contact:", "Select Reason [1-5]", reasonItems, defReason)
-		if rErr != nil {
-			if errors.Is(rErr, ErrWizardBack) {
-				return nil
-			}
-			return rErr
-		}
-		switch reasonChoice {
-		case "1":
-			opts.ReasonForContact = "General Problem"
-		case "2":
-			opts.ReasonForContact = "Configuration Assistance"
-		case "3":
-			opts.ReasonForContact = "Software Bug"
-		case "4":
-			opts.ReasonForContact = "Hardware Issue"
-		case "5":
-			opts.ReasonForContact = "Upgrade Assistance"
-		default:
-			if strings.TrimSpace(reasonChoice) != "" {
-				opts.ReasonForContact = reasonChoice
-			}
-		}
+		err = promptReasonField(reader, out, opts, schema)
 	case 7:
 		opts.Subject, err = promptRequiredNavField(reader, out, "One-Line Problem Summary (Subject)", opts.Subject)
 	case 8:
@@ -477,9 +845,25 @@ func editWizardField(reader *bufio.Reader, out io.Writer, fieldNum int, opts *Ca
 	case 9:
 		opts.ContactEmail, err = promptRequiredNavField(reader, out, "Case Owner Email", opts.ContactEmail)
 	case 10:
-		opts.ContactMethod, err = promptNavField(reader, out, "Preferred Contact Method (Email, Phone, Web)", opts.ContactMethod)
+		methodDef := opts.ContactMethod
+		if schema != nil && len(schema.PreferredContactMethods) > 0 {
+			if canon, ok := schema.HasContactMethod(methodDef); ok {
+				methodDef = canon
+			} else {
+				methodDef = ""
+			}
+		}
+		opts.ContactMethod, err = promptNavField(reader, out, wizardContactMethodHint(schema), methodDef)
 	case 11:
-		opts.Timezone, err = promptNavField(reader, out, "Timezone", opts.Timezone)
+		tzDef := opts.Timezone
+		if schema != nil && len(schema.TimeZones) > 0 {
+			if canon, ok := schema.HasTimeZone(tzDef); ok {
+				tzDef = canon
+			} else {
+				tzDef = schema.MatchSystemTimeZone(time.Now())
+			}
+		}
+		opts.Timezone, err = promptNavField(reader, out, "Timezone", tzDef)
 	case 12:
 		opts.Hostname, err = promptNavField(reader, out, "Affected Hostname (optional)", opts.Hostname)
 	case 13:
@@ -505,6 +889,14 @@ func RunCaseWizard(ctx context.Context, in io.Reader, out io.Writer, client *cas
 	fmt.Fprintln(out, "the payload before any live ticket is submitted.")
 	fmt.Fprintln(out)
 
+	// Discover live MyF5 payload schema when connected so defaults never suggest unlisted values.
+	var schema *cases.CaseMetadataSchema
+	if client != nil {
+		if meta, err := client.GetMetadata(ctx); err == nil {
+			schema = cases.ParseMetadataSchema(meta)
+		}
+	}
+
 	opts := CaseWizardOptions{
 		ProductFamily:    "BIG-IP",
 		Product:          "BIG-IP LTM",
@@ -513,6 +905,10 @@ func RunCaseWizard(ctx context.Context, in io.Reader, out io.Writer, client *cas
 		ReasonForContact: "General Problem",
 		ContactMethod:    "Email",
 		Timezone:         detectSystemTimezone(),
+	}
+	if schema != nil {
+		opts.Timezone = schema.MatchSystemTimeZone(time.Now())
+		sanitizeDefaultsAgainstSchema(&opts, schema)
 	}
 
 	// Try reading email from cached credentials or profile
@@ -527,35 +923,35 @@ func RunCaseWizard(ctx context.Context, in io.Reader, out io.Writer, client *cas
 	for step >= 1 && step <= 5 {
 		switch step {
 		case 1:
-			next, err := runStep1AutoDetection(ctx, reader, out, &opts)
+			next, err := runStep1AutoDetectionWithSchema(ctx, reader, in, out, &opts, schema)
 			if err != nil {
 				return err
 			}
 			step = next
 			startField = 1
 		case 2:
-			next, nextField, err := runStep2Entitlement(reader, out, &opts, startField)
+			next, nextField, err := runStep2Entitlement(reader, out, &opts, schema, startField)
 			if err != nil {
 				return err
 			}
 			step = next
 			startField = nextField
 		case 3:
-			next, nextField, err := runStep3Details(reader, out, &opts, startField)
+			next, nextField, err := runStep3Details(reader, out, &opts, schema, startField)
 			if err != nil {
 				return err
 			}
 			step = next
 			startField = nextField
 		case 4:
-			next, nextField, err := runStep4Contact(reader, out, &opts, startField)
+			next, nextField, err := runStep4Contact(reader, out, &opts, schema, startField)
 			if err != nil {
 				return err
 			}
 			step = next
 			startField = nextField
 		case 5:
-			next, err := runStep5Review(ctx, reader, out, client, &opts)
+			next, err := runStep5Review(ctx, reader, out, client, &opts, schema)
 			if err != nil {
 				return err
 			}
@@ -572,14 +968,18 @@ func RunCaseWizard(ctx context.Context, in io.Reader, out io.Writer, client *cas
 
 // runStep1AutoDetection handles appliance metadata and QKView diagnostic auto-detection.
 func runStep1AutoDetection(ctx context.Context, reader *bufio.Reader, out io.Writer, opts *CaseWizardOptions) (int, error) {
+	return runStep1AutoDetectionWithSchema(ctx, reader, nil, out, opts, nil)
+}
+
+func runStep1AutoDetectionWithSchema(ctx context.Context, reader *bufio.Reader, in io.Reader, out io.Writer, opts *CaseWizardOptions, schema *cases.CaseMetadataSchema) (int, error) {
 	fmt.Fprintln(out, "[Step 1/5] Appliance Metadata & Diagnostic Auto-Detection")
 	fmt.Fprintln(out, "Auto-detection inspects an appliance or QKView archive to populate:")
-	fmt.Fprintln(out, "  - Product Family, Product Name, and TMOS Version")
+	fmt.Fprintln(out, "  - Product Family, Product Name, and Software Version")
 	fmt.Fprintln(out, "  - Serial Number or License Registration Key")
 	fmt.Fprintln(out, "  - Hostname and provisioned modules")
 	fmt.Fprintln(out)
 	detectItems := []SelectItem{
-		{ID: "1", Title: "Connect to a live BIG-IP / BIG-IQ host (via REST/SSH)"},
+		{ID: "1", Title: "Connect to a live appliance (BIG-IP / BIG-IQ / F5OS via REST or SSH)"},
 		{ID: "2", Title: "Inspect a local QKView archive (.qkview file)"},
 		{ID: "3", Title: "Skip auto-detection (enter details manually)"},
 	}
@@ -593,90 +993,171 @@ func runStep1AutoDetection(ctx context.Context, reader *bufio.Reader, out io.Wri
 
 	switch detectChoice {
 	case "1":
-		host, err := promptNavField(reader, out, "Enter appliance Host or IP", "")
-		if err == nil && host != "" {
-			user, _ := promptNavField(reader, out, "Appliance username", "admin")
-			fmt.Fprintf(out, "Connecting to %s to extract system metadata...\n", host)
-			info := getSystemInfoTarget(ctx, host, "auto", user, 0, "", "auto", "", "")
-			if info != nil {
-				info.PopulateCaseAttributes()
-				if sn := info.PreferredSerialNumber(); sn != "" {
-					opts.SerialNumber = sn
+		typeItems := []SelectItem{
+			{ID: "1", Title: "BIG-IP / BIG-IQ"},
+			{ID: "2", Title: "F5OS (rSeries / VELOS)"},
+		}
+		applianceType, tErr := selectNavField(reader, nil, out, "Select appliance platform:", "Platform [1-2]", typeItems, "1")
+		if tErr != nil {
+			if errors.Is(tErr, ErrWizardBack) {
+				return 2, nil
+			}
+			return 0, tErr
+		}
+		isF5OS := applianceType == "2"
+
+		host, hErr := promptNavField(reader, out, "Enter appliance Host or IP", "")
+		if hErr != nil {
+			if errors.Is(hErr, ErrWizardBack) {
+				return 2, nil
+			}
+			return 0, hErr
+		}
+		if host != "" {
+			defUser := "admin"
+			if isF5OS && strings.TrimSpace(os.Getenv("F5OS_USER")) != "" {
+				defUser = strings.TrimSpace(os.Getenv("F5OS_USER"))
+			}
+			user, uErr := promptNavField(reader, out, "Appliance username", defUser)
+			if uErr != nil {
+				if errors.Is(uErr, ErrWizardBack) {
+					return 1, nil
 				}
-				if info.Version != "" {
-					opts.Version = info.Version
+				return 0, uErr
+			}
+
+			authItems := []SelectItem{
+				{ID: "1", Title: "Password"},
+				{ID: "2", Title: "SSH private key"},
+			}
+			authChoice, aErr := selectNavField(reader, nil, out, "Select authentication method:", "Auth method [1-2]", authItems, "1")
+			if aErr != nil {
+				if errors.Is(aErr, ErrWizardBack) {
+					return 1, nil
 				}
-				if info.Hostname != "" {
-					opts.Hostname = info.Hostname
+				return 0, aErr
+			}
+
+			var pwBytes []byte
+			var keyPath, knownHosts, tlsPin, caCert, method string
+			if authChoice == "2" {
+				method = "ssh"
+				defKey := os.Getenv("BIGIP_KEY")
+				if isF5OS {
+					defKey = os.Getenv("F5OS_KEY")
 				}
-				if info.IsBIGIQ() {
-					opts.ProductFamily = "BIG-IQ"
-					opts.Product = "BIG-IQ Centralized Management"
+				rawKey, kErr := promptNavField(reader, out, "SSH private key path", defKey)
+				if kErr != nil {
+					if errors.Is(kErr, ErrWizardBack) {
+						return 1, nil
+					}
+					return 0, kErr
+				}
+				keyPath = expandHomePath(rawKey)
+				if keyPath != "" {
+					if cleanKey, vErr := bigip.ValidateCredentialFilePath(keyPath, "SSH private key"); vErr != nil {
+						fmt.Fprintf(out, "[!] Invalid SSH private key path: %v\n\n", vErr)
+						return 2, nil
+					} else {
+						keyPath = cleanKey
+					}
+				}
+				if isF5OS {
+					knownHosts = strings.TrimSpace(os.Getenv("F5OS_KNOWN_HOSTS"))
 				} else {
-					opts.ProductFamily = "BIG-IP"
-					if info.Platform != "" {
-						opts.Product = fmt.Sprintf("BIG-IP %s", info.Platform)
-					} else if p := info.CaseAttributes["product"]; p != "" {
-						opts.Product = p
+					knownHosts = strings.TrimSpace(os.Getenv("BIGIP_KNOWN_HOSTS"))
+				}
+			} else {
+				method = "auto"
+				envPW := os.Getenv("BIGIP_PASSWORD")
+				if envPW == "" {
+					envPW = os.Getenv("BIGIQ_PASSWORD")
+				}
+				if isF5OS {
+					envPW = os.Getenv("F5OS_PASSWORD")
+				}
+				enteredPW, pErr := promptWizardSecret(reader, in, out, fmt.Sprintf("Password for %s@%s", user, host), envPW != "")
+				if pErr != nil {
+					return 0, pErr
+				}
+				if len(enteredPW) > 0 {
+					pwBytes = enteredPW
+				} else if envPW != "" {
+					pwBytes = []byte(envPW)
+				}
+				defer auth.ZeroBytes(pwBytes)
+
+				if isF5OS {
+					caCert = strings.TrimSpace(os.Getenv("F5OS_CA_CERT"))
+					defPin := strings.TrimSpace(os.Getenv("F5OS_TLS_PIN"))
+					pinVal, pinErr := promptNavField(reader, out, "F5OS TLS SHA-256 pin (optional, Enter to use system CA / F5OS_CA_CERT)", defPin)
+					if pinErr != nil && !errors.Is(pinErr, ErrWizardBack) {
+						return 0, pinErr
 					}
+					tlsPin = strings.TrimSpace(pinVal)
 				}
-				fmt.Fprintln(out, "\n✓ Successfully extracted appliance details:")
-				fmt.Fprintf(out, "  Product Family : %s\n", opts.ProductFamily)
-				fmt.Fprintf(out, "  Product        : %s\n", opts.Product)
-				fmt.Fprintf(out, "  TMOS Version   : %s\n", opts.Version)
-				fmt.Fprintf(out, "  Serial Number  : %s\n", opts.SerialNumber)
-				if opts.Hostname != "" {
-					fmt.Fprintf(out, "  Hostname       : %s\n", opts.Hostname)
-				}
-				if info.Lifecycle == nil {
-					info.EvaluateLifecycle(time.Now())
-				}
-				if info.Lifecycle != nil && len(info.Lifecycle.Warnings) > 0 {
-					fmt.Fprintln(out, "\n  ⚠️  Lifecycle & Support Warnings:")
-					for _, w := range info.Lifecycle.Warnings {
-						fmt.Fprintf(out, "     - %s\n", w)
+			}
+
+			fmt.Fprintf(out, "Connecting to %s to extract system metadata...\n", host)
+			if isF5OS {
+				info, fErr := wizardFetchF5OSInfo(ctx, host, user, pwBytes, keyPath, knownHosts, tlsPin, caCert, method, false)
+				if fErr != nil {
+					fmt.Fprintf(out, "[!] Failed to extract F5OS appliance details: %v\n\n", fErr)
+				} else if info != nil {
+					applyF5OSSystemInfoToWizard(info, opts, schema)
+					fmt.Fprintln(out, "\n✓ Successfully extracted F5OS appliance details:")
+					fmt.Fprintf(out, "  Role           : %s\n", info.Role)
+					fmt.Fprintf(out, "  Product Family : %s\n", opts.ProductFamily)
+					fmt.Fprintf(out, "  Product        : %s\n", opts.Product)
+					fmt.Fprintf(out, "  Version        : %s\n", opts.Version)
+					fmt.Fprintf(out, "  Serial Number  : %s\n", opts.SerialNumber)
+					if opts.Hostname != "" {
+						fmt.Fprintf(out, "  Hostname       : %s\n", opts.Hostname)
 					}
-					if info.Lifecycle.Software.Recommendation != "" && info.Lifecycle.Software.Warning != "" {
-						fmt.Fprintf(out, "     - Software Rec: %s\n", info.Lifecycle.Software.Recommendation)
-					}
+					fmt.Fprintln(out)
 				}
-				fmt.Fprintln(out)
+			} else {
+				info, bErr := wizardFetchBIGIPInfo(ctx, host, user, pwBytes, keyPath, knownHosts, method)
+				if bErr != nil {
+					fmt.Fprintf(out, "[!] Failed to extract appliance details: %v\n\n", bErr)
+				} else if info != nil {
+					applyBIGIPSystemInfoToWizard(info, opts, schema)
+					fmt.Fprintln(out, "\n✓ Successfully extracted appliance details:")
+					fmt.Fprintf(out, "  Product Family : %s\n", opts.ProductFamily)
+					fmt.Fprintf(out, "  Product        : %s\n", opts.Product)
+					fmt.Fprintf(out, "  Version        : %s\n", opts.Version)
+					fmt.Fprintf(out, "  Serial Number  : %s\n", opts.SerialNumber)
+					if opts.Hostname != "" {
+						fmt.Fprintf(out, "  Hostname       : %s\n", opts.Hostname)
+					}
+					if info.Lifecycle == nil {
+						info.EvaluateLifecycle(time.Now())
+					}
+					if info.Lifecycle != nil && len(info.Lifecycle.Warnings) > 0 {
+						fmt.Fprintln(out, "\n  ⚠️  Lifecycle & Support Warnings:")
+						for _, w := range info.Lifecycle.Warnings {
+							fmt.Fprintf(out, "     - %s\n", w)
+						}
+						if info.Lifecycle.Software.Recommendation != "" && info.Lifecycle.Software.Warning != "" {
+							fmt.Fprintf(out, "     - Software Rec: %s\n", info.Lifecycle.Software.Recommendation)
+						}
+					}
+					fmt.Fprintln(out)
+				}
 			}
 		}
 	case "2":
 		qkviewPath, err := promptNavField(reader, out, "Enter path to .qkview file", "")
 		if err == nil && qkviewPath != "" {
-			info, qkErr := bigip.InspectQKView(qkviewPath)
+			info, qkErr := bigip.InspectQKView(expandHomePath(qkviewPath))
 			if qkErr != nil {
 				fmt.Fprintf(out, "[!] Failed to inspect QKView: %v\n", qkErr)
 			} else {
-				info.PopulateCaseAttributes()
-				if sn := info.PreferredSerialNumber(); sn != "" {
-					opts.SerialNumber = sn
-				}
-				if info.Version != "" {
-					opts.Version = info.Version
-				}
-				if info.Hostname != "" {
-					opts.Hostname = info.Hostname
-				}
-				if info.IsBIGIQ() {
-					opts.ProductFamily = "BIG-IQ"
-					opts.Product = "BIG-IQ Centralized Management"
-				} else {
-					if opts.ProductFamily == "" {
-						opts.ProductFamily = "BIG-IP"
-					}
-					if info.Platform != "" {
-						opts.Product = fmt.Sprintf("BIG-IP %s", info.Platform)
-					} else if p := info.CaseAttributes["product"]; p != "" {
-						opts.Product = p
-					}
-				}
+				applyBIGIPSystemInfoToWizard(info, opts, schema)
 				fmt.Fprintln(out, "\n✓ Successfully extracted QKView diagnostic details:")
 				fmt.Fprintf(out, "  Product Family : %s\n", opts.ProductFamily)
 				fmt.Fprintf(out, "  Product        : %s\n", opts.Product)
-				fmt.Fprintf(out, "  TMOS Version   : %s\n", opts.Version)
+				fmt.Fprintf(out, "  Version        : %s\n", opts.Version)
 				fmt.Fprintf(out, "  Serial Number  : %s\n", opts.SerialNumber)
 				if opts.Hostname != "" {
 					fmt.Fprintf(out, "  Hostname       : %s\n", opts.Hostname)
@@ -701,7 +1182,7 @@ func runStep1AutoDetection(ctx context.Context, reader *bufio.Reader, out io.Wri
 }
 
 // runStep2Entitlement prompts for product identity and entitlement identifiers.
-func runStep2Entitlement(reader *bufio.Reader, out io.Writer, opts *CaseWizardOptions, startField int) (int, int, error) {
+func runStep2Entitlement(reader *bufio.Reader, out io.Writer, opts *CaseWizardOptions, schema *cases.CaseMetadataSchema, startField int) (int, int, error) {
 	fmt.Fprintln(out, "[Step 2/5] Product & Entitlement Details")
 	fmt.Fprintln(out, "  (Type ':b' at any prompt to go back to previous field)")
 
@@ -713,16 +1194,49 @@ func runStep2Entitlement(reader *bufio.Reader, out io.Writer, opts *CaseWizardOp
 		var err error
 		switch field {
 		case 1:
-			opts.ProductFamily, err = promptRequiredNavField(reader, out, "Product Family (e.g. BIG-IP, BIG-IQ, NGINX)", opts.ProductFamily)
+			prevFam := opts.ProductFamily
+			famDef := opts.ProductFamily
+			if schema != nil && len(schema.ProductFamilies) > 0 {
+				if canon, ok := schema.HasProductFamily(famDef); ok {
+					famDef = canon
+				} else {
+					famDef = ""
+				}
+			}
+			opts.ProductFamily, err = promptRequiredNavField(reader, out, wizardFamilyPromptLabel(schema), famDef)
 			if errors.Is(err, ErrWizardBack) {
 				return 1, 1, nil // go back to Step 1
 			}
 			if err != nil {
 				return 0, 0, err
 			}
+			if schema != nil {
+				if canon, ok := schema.HasProductFamily(opts.ProductFamily); ok {
+					opts.ProductFamily = canon
+				}
+				if !strings.EqualFold(prevFam, opts.ProductFamily) {
+					if _, ok := schema.HasProduct(opts.ProductFamily, opts.Product); !ok {
+						opts.Product = ""
+						opts.Version = ""
+					}
+				}
+			}
 			field = 2
 		case 2:
-			opts.Product, err = promptRequiredNavField(reader, out, "Product Name (e.g. BIG-IP LTM, BIG-IP DNS)", opts.Product)
+			prevProd := opts.Product
+			prodDef := opts.Product
+			if schema != nil {
+				if len(schema.ProductsFor(opts.ProductFamily)) > 0 {
+					if canon, ok := schema.HasProduct(opts.ProductFamily, prodDef); ok {
+						prodDef = canon
+					} else {
+						prodDef = ""
+					}
+				} else if len(schema.ProductFamilies) > 0 {
+					prodDef = ""
+				}
+			}
+			opts.Product, err = promptRequiredNavField(reader, out, wizardProductPromptLabel(schema, opts.ProductFamily), prodDef)
 			if errors.Is(err, ErrWizardBack) {
 				field = 1 // go back to Product Family
 				continue
@@ -730,9 +1244,32 @@ func runStep2Entitlement(reader *bufio.Reader, out io.Writer, opts *CaseWizardOp
 			if err != nil {
 				return 0, 0, err
 			}
+			if schema != nil {
+				if canon, ok := schema.HasProduct(opts.ProductFamily, opts.Product); ok {
+					opts.Product = canon
+				}
+				if !strings.EqualFold(prevProd, opts.Product) {
+					if _, ok := schema.HasVersion(opts.ProductFamily, opts.Product, opts.Version); !ok {
+						opts.Version = ""
+					}
+				}
+			}
 			field = 3
 		case 3:
-			opts.Version, err = promptRequiredNavField(reader, out, "Product Version (e.g. 17.5.1)", opts.Version)
+			verDef := opts.Version
+			if schema != nil {
+				vers := schema.VersionsFor(opts.ProductFamily, opts.Product)
+				if len(vers) > 0 {
+					if canon, ok := schema.HasVersion(opts.ProductFamily, opts.Product, verDef); ok {
+						verDef = canon
+					} else {
+						verDef = ""
+					}
+				} else if len(schema.ProductFamilies) > 0 {
+					verDef = ""
+				}
+			}
+			opts.Version, err = promptRequiredNavField(reader, out, "Product Version (e.g. 17.5.1)", verDef)
 			if errors.Is(err, ErrWizardBack) {
 				field = 2 // go back to Product Name
 				continue
@@ -740,7 +1277,7 @@ func runStep2Entitlement(reader *bufio.Reader, out io.Writer, opts *CaseWizardOp
 			if err != nil {
 				return 0, 0, err
 			}
-			if strings.EqualFold(opts.ProductFamily, "BIG-IP") || strings.Contains(strings.ToUpper(opts.Product), "BIG-IP") {
+			if (strings.EqualFold(opts.ProductFamily, "BIG-IP") || strings.Contains(strings.ToUpper(opts.Product), "BIG-IP")) && !strings.EqualFold(opts.Product, "F5OS") && !strings.EqualFold(opts.Product, "BIG-IQ") {
 				lc := bigip.EvaluateLifecycle(opts.Version, opts.Product, time.Now())
 				if len(lc.Warnings) > 0 {
 					fmt.Fprintln(out)
@@ -776,7 +1313,7 @@ func runStep2Entitlement(reader *bufio.Reader, out io.Writer, opts *CaseWizardOp
 }
 
 // runStep3Details prompts for priority, reason for contact, subject, and detailed description.
-func runStep3Details(reader *bufio.Reader, out io.Writer, opts *CaseWizardOptions, startField int) (int, int, error) {
+func runStep3Details(reader *bufio.Reader, out io.Writer, opts *CaseWizardOptions, schema *cases.CaseMetadataSchema, startField int) (int, int, error) {
 	fmt.Fprintln(out, "[Step 3/5] Issue Priority & Problem Description")
 	fmt.Fprintln(out, "  (Type ':b' at any prompt to go back to previous field)")
 
@@ -787,93 +1324,22 @@ func runStep3Details(reader *bufio.Reader, out io.Writer, opts *CaseWizardOption
 	for field <= 4 {
 		switch field {
 		case 1:
-			prioItems := []SelectItem{
-				{ID: "1", Title: "1 - Site Down", Description: "Critical: production network down / business halt"},
-				{ID: "2", Title: "2 - Site At Risk", Description: "High: redundant pair failed / imminent outage"},
-				{ID: "3", Title: "3 - Performance Degraded", Description: "Medium: degraded throughput / viable workaround"},
-				{ID: "4", Title: "4 - General Assistance", Description: "Low: questions / non-urgent config help"},
-			}
-
-			defPrio := "4"
-			switch opts.Priority {
-			case cases.PrioritySiteDown:
-				defPrio = "1"
-			case cases.PrioritySiteAtRisk:
-				defPrio = "2"
-			case cases.PriorityPerformanceDegraded:
-				defPrio = "3"
-			case cases.PriorityGeneralAssistance:
-				defPrio = "4"
-			}
-
-			prioChoice, err := selectNavField(reader, nil, out, "Select Case Priority:", "Select Priority [1-4]", prioItems, defPrio)
+			err := promptPriorityField(reader, out, opts, schema)
 			if errors.Is(err, ErrWizardBack) {
 				return 2, 4, nil // go back to Step 2, field 4 (Entitlement)
 			}
 			if err != nil {
 				return 0, 0, err
 			}
-			switch prioChoice {
-			case "1":
-				opts.Priority = cases.PrioritySiteDown
-			case "2":
-				opts.Priority = cases.PrioritySiteAtRisk
-			case "3":
-				opts.Priority = cases.PriorityPerformanceDegraded
-			case "4":
-				opts.Priority = cases.PriorityGeneralAssistance
-			default:
-				if strings.TrimSpace(prioChoice) != "" {
-					opts.Priority = prioChoice
-				}
-			}
 			field = 2
 		case 2:
-			reasonItems := []SelectItem{
-				{ID: "1", Title: "General Problem"},
-				{ID: "2", Title: "Configuration Assistance"},
-				{ID: "3", Title: "Software Bug / Issue"},
-				{ID: "4", Title: "Hardware Issue"},
-				{ID: "5", Title: "Upgrade Assistance"},
-			}
-
-			defReason := "1"
-			switch opts.ReasonForContact {
-			case "General Problem":
-				defReason = "1"
-			case "Configuration Assistance":
-				defReason = "2"
-			case "Software Bug":
-				defReason = "3"
-			case "Hardware Issue":
-				defReason = "4"
-			case "Upgrade Assistance":
-				defReason = "5"
-			}
-
-			reasonChoice, err := selectNavField(reader, nil, out, "Select Reason for Contact:", "Select Reason [1-5]", reasonItems, defReason)
+			err := promptReasonField(reader, out, opts, schema)
 			if errors.Is(err, ErrWizardBack) {
 				field = 1 // go back to Priority
 				continue
 			}
 			if err != nil {
 				return 0, 0, err
-			}
-			switch reasonChoice {
-			case "1":
-				opts.ReasonForContact = "General Problem"
-			case "2":
-				opts.ReasonForContact = "Configuration Assistance"
-			case "3":
-				opts.ReasonForContact = "Software Bug"
-			case "4":
-				opts.ReasonForContact = "Hardware Issue"
-			case "5":
-				opts.ReasonForContact = "Upgrade Assistance"
-			default:
-				if strings.TrimSpace(reasonChoice) != "" {
-					opts.ReasonForContact = reasonChoice
-				}
 			}
 			field = 3
 		case 3:
@@ -912,7 +1378,7 @@ func runStep3Details(reader *bufio.Reader, out io.Writer, opts *CaseWizardOption
 }
 
 // runStep4Contact prompts for contact details and environment metadata.
-func runStep4Contact(reader *bufio.Reader, out io.Writer, opts *CaseWizardOptions, startField int) (int, int, error) {
+func runStep4Contact(reader *bufio.Reader, out io.Writer, opts *CaseWizardOptions, schema *cases.CaseMetadataSchema, startField int) (int, int, error) {
 	fmt.Fprintln(out, "[Step 4/5] Contact & Environmental Information")
 	fmt.Fprintln(out, "  (Type ':b' at any prompt to go back to previous field)")
 
@@ -933,7 +1399,15 @@ func runStep4Contact(reader *bufio.Reader, out io.Writer, opts *CaseWizardOption
 			}
 			field = 2
 		case 2:
-			opts.ContactMethod, err = promptNavField(reader, out, "Preferred Contact Method (Email, Phone, Web)", opts.ContactMethod)
+			methodDef := opts.ContactMethod
+			if schema != nil && len(schema.PreferredContactMethods) > 0 {
+				if canon, ok := schema.HasContactMethod(methodDef); ok {
+					methodDef = canon
+				} else {
+					methodDef = ""
+				}
+			}
+			opts.ContactMethod, err = promptNavField(reader, out, wizardContactMethodHint(schema), methodDef)
 			if errors.Is(err, ErrWizardBack) {
 				field = 1 // go back to Email
 				continue
@@ -943,7 +1417,15 @@ func runStep4Contact(reader *bufio.Reader, out io.Writer, opts *CaseWizardOption
 			}
 			field = 3
 		case 3:
-			opts.Timezone, err = promptNavField(reader, out, "Timezone", opts.Timezone)
+			tzDef := opts.Timezone
+			if schema != nil && len(schema.TimeZones) > 0 {
+				if canon, ok := schema.HasTimeZone(tzDef); ok {
+					tzDef = canon
+				} else {
+					tzDef = schema.MatchSystemTimeZone(time.Now())
+				}
+			}
+			opts.Timezone, err = promptNavField(reader, out, "Timezone", tzDef)
 			if errors.Is(err, ErrWizardBack) {
 				field = 2 // go back to Contact Method
 				continue
@@ -979,7 +1461,7 @@ func runStep4Contact(reader *bufio.Reader, out io.Writer, opts *CaseWizardOption
 }
 
 // runStep5Review presents payload review, dry-run safety gates, field re-editing, and submission.
-func runStep5Review(ctx context.Context, reader *bufio.Reader, out io.Writer, client *cases.Client, opts *CaseWizardOptions) (int, error) {
+func runStep5Review(ctx context.Context, reader *bufio.Reader, out io.Writer, client *cases.Client, opts *CaseWizardOptions, schema *cases.CaseMetadataSchema) (int, error) {
 	for {
 		isSubscription := strings.EqualFold(opts.ProductFamily, "NGINX") || strings.EqualFold(opts.ProductFamily, "Aspen Mesh")
 
@@ -1049,7 +1531,7 @@ func runStep5Review(ctx context.Context, reader *bufio.Reader, out io.Writer, cl
 			fmt.Fprintf(out, "  [13] Ticket Ref      : (none)\n")
 		}
 		fmt.Fprintln(out, "========================================================================")
-		if strings.EqualFold(opts.ProductFamily, "BIG-IP") || strings.Contains(strings.ToUpper(opts.Product), "BIG-IP") {
+		if (strings.EqualFold(opts.ProductFamily, "BIG-IP") || strings.Contains(strings.ToUpper(opts.Product), "BIG-IP")) && !strings.EqualFold(opts.Product, "F5OS") && !strings.EqualFold(opts.Product, "BIG-IQ") {
 			lc := bigip.EvaluateLifecycle(opts.Version, opts.Product, time.Now())
 			if len(lc.Warnings) > 0 {
 				fmt.Fprintln(out, "⚠️  LIFECYCLE WARNING:")
@@ -1088,7 +1570,7 @@ func runStep5Review(ctx context.Context, reader *bufio.Reader, out io.Writer, cl
 
 		// If user typed a direct field number 1-13
 		if num, aErr := strconv.Atoi(action); aErr == nil && num >= 1 && num <= 13 {
-			if editErr := editWizardField(reader, out, num, opts); editErr != nil {
+			if editErr := editWizardFieldWithSchema(reader, out, num, opts, schema); editErr != nil {
 				return 0, editErr
 			}
 			continue
@@ -1108,7 +1590,7 @@ func runStep5Review(ctx context.Context, reader *bufio.Reader, out io.Writer, cl
 				return 0, pErr
 			}
 			if num, aErr := strconv.Atoi(strings.TrimSpace(fieldStr)); aErr == nil && num >= 1 && num <= 13 {
-				if editErr := editWizardField(reader, out, num, opts); editErr != nil {
+				if editErr := editWizardFieldWithSchema(reader, out, num, opts, schema); editErr != nil {
 					return 0, editErr
 				}
 			}
@@ -1133,6 +1615,15 @@ func runStep5Review(ctx context.Context, reader *bufio.Reader, out io.Writer, cl
 			if len(missing) > 0 {
 				fmt.Fprintf(out, "\n[ERROR] Incomplete payload: missing required fields: %s\n", strings.Join(missing, ", "))
 				return 0, fmt.Errorf("missing required fields: %s", strings.Join(missing, ", "))
+			}
+
+			if schema != nil {
+				if schemaErrs := schema.ValidatePayload(payload); len(schemaErrs) > 0 {
+					fmt.Fprintln(out, "\n[WARNING] Payload values do not match discovered MyF5 schema:")
+					for _, se := range schemaErrs {
+						fmt.Fprintf(out, "  - %s\n", se)
+					}
+				}
 			}
 
 			fmt.Fprintln(out, "\n✓ All required fields present and valid.")

@@ -46,6 +46,11 @@ func isInternalModule(mod string) bool {
 	return m == "" || m == "mgmt" || m == "tmm" || m == "host" || m == "internal" || m == "none"
 }
 
+func isPlaceholderValue(val string) bool {
+	v := strings.ToLower(strings.TrimSpace(val))
+	return v == "" || v == "-" || v == "--" || v == "none" || v == "n/a" || v == "null"
+}
+
 // PreferredSerialNumber returns the primary identifier required for support cases and entitlements.
 // It prioritizes the Chassis Serial Number (e.g., hardware serial or VE UUID), falling back
 // to the License Registration Key.
@@ -309,7 +314,7 @@ func InspectQKViewReader(r io.Reader) (*SystemInfo, error) {
 					v := strings.TrimSpace(parts[1])
 					switch k {
 					case "Product":
-						if info.Product == "" {
+						if v != "" && (info.Product == "" || strings.EqualFold(info.Product, "Virtual Edition")) {
 							info.Product = v
 						}
 					case "Version":
@@ -346,7 +351,7 @@ func InspectQKViewReader(r io.Reader) (*SystemInfo, error) {
 			scanner := newLimitedScanner(tr)
 			for scanner.Scan() {
 				line := scanner.Text()
-				if m := licenseFileRegKeyRe.FindStringSubmatch(line); len(m) > 1 && info.RegistrationKey == "" {
+				if m := licenseFileRegKeyRe.FindStringSubmatch(line); len(m) > 1 && info.RegistrationKey == "" && !isPlaceholderValue(m[1]) {
 					info.RegistrationKey = strings.TrimSpace(m[1])
 				}
 				if m := licenseFileSerialRe.FindStringSubmatch(line); len(m) > 1 && info.ChassisSerialNumber == "" {
@@ -419,11 +424,11 @@ func InspectQKViewReader(r io.Reader) (*SystemInfo, error) {
 					if m := platformRe.FindStringSubmatch(line); len(m) > 1 && m[1] != "" && info.Platform == "" {
 						info.Platform = strings.TrimSpace(m[1])
 					}
-					if m := productRe.FindStringSubmatch(line); len(m) > 1 && m[1] != "" {
+					if m := productRe.FindStringSubmatch(line); len(m) > 1 && strings.TrimSpace(m[1]) != "" && info.Product == "" {
 						info.Product = strings.TrimSpace(m[1])
 					}
 				}
-				if m := mcpRegKeyRe.FindStringSubmatch(line); len(m) > 1 && m[1] != "" && info.RegistrationKey == "" {
+				if m := mcpRegKeyRe.FindStringSubmatch(line); len(m) > 1 && !isPlaceholderValue(m[1]) && info.RegistrationKey == "" {
 					info.RegistrationKey = strings.TrimSpace(m[1])
 				}
 
@@ -744,8 +749,8 @@ func parseLicenseJSON(body []byte, info *SystemInfo) {
 
 	findNestedString(raw, func(key, val string) {
 		k := strings.ToLower(key)
-		if (k == "registrationkey" || k == "baseregkey") && info.RegistrationKey == "" {
-			info.RegistrationKey = val
+		if (k == "registrationkey" || k == "baseregkey") && info.RegistrationKey == "" && !isPlaceholderValue(val) {
+			info.RegistrationKey = strings.TrimSpace(val)
 		}
 	})
 }
@@ -816,7 +821,7 @@ func parseDeviceInfoJSON(body []byte, info *SystemInfo) {
 	}
 	if info.RegistrationKey == "" {
 		for _, s := range []string{d.RegistrationKey, d.BaseRegKey} {
-			if strings.TrimSpace(s) != "" {
+			if !isPlaceholderValue(s) {
 				info.RegistrationKey = strings.TrimSpace(s)
 				break
 			}
@@ -1003,8 +1008,8 @@ func parseTmshOutput(output string) *SystemInfo {
 		if m := chassisRe.FindStringSubmatch(line); len(m) > 1 && info.ChassisSerialNumber == "" {
 			info.ChassisSerialNumber = m[1]
 		}
-		if m := regKeyRe.FindStringSubmatch(line); len(m) > 1 && info.RegistrationKey == "" {
-			info.RegistrationKey = m[1]
+		if m := regKeyRe.FindStringSubmatch(line); len(m) > 1 && info.RegistrationKey == "" && !isPlaceholderValue(m[1]) {
+			info.RegistrationKey = strings.TrimSpace(m[1])
 		}
 		if m := macRe.FindStringSubmatch(line); len(m) > 1 && info.BaseMac == "" {
 			info.BaseMac = m[1]

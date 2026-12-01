@@ -814,3 +814,143 @@ func TestBigIQTargetTypeNormalization_UnhyphenatedBigIQ(t *testing.T) {
 		t.Errorf("expected ApplyGeoIP to reject TargetType 'bigiq'")
 	}
 }
+
+func TestCheckReadyWithKind_AutoDetectsBIGIQViaFailoverStateAfterTokenAuth(t *testing.T) {
+	srv := newMockServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mgmt/shared/authn/login":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if _, hasProvider := body["loginProviderName"]; hasProvider {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"token":{"token":"bigiq-unlicensed-tok"}}`))
+		case "/mgmt/tm/sys/ready":
+			if r.Header.Get("X-F5-Auth-Token") != "bigiq-unlicensed-tok" {
+				w.Header().Set("WWW-Authenticate", `Token realm="REST Framework"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case "/mgmt/shared/failover-state":
+			if r.Header.Get("X-F5-Auth-Token") != "bigiq-unlicensed-tok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"haStatus":{"currentState":"OPERATIONAL"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	// TargetType intentionally omitted ("auto" / BIG-IP default), simulating `myf5 geoip <bigiq>` or `myf5 push <bigiq>`.
+	c, err := NewClientWithOptions(ClientOptions{
+		Host:       u.Hostname(),
+		Port:       port,
+		Username:   "admin",
+		Password:   "SecretPass123",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClientWithOptions failed: %v", err)
+	}
+	c.Scheme = "http"
+	defer c.Zero()
+
+	kind, err := c.CheckReadyWithKind(context.Background())
+	if err != nil {
+		t.Fatalf("CheckReadyWithKind failed: %v", err)
+	}
+	if kind != "BIG-IQ" {
+		t.Errorf("expected auto-detected BIG-IQ via /mgmt/shared/failover-state, got %q", kind)
+	}
+}
+
+func TestNewClientWithOptions_RejectsZeroedPasswordBytesEvenWithPasswordString(t *testing.T) {
+	zeroed := make([]byte, 16)
+	_, err := NewClientWithOptions(ClientOptions{
+		Host:          "192.0.2.1",
+		Port:          443,
+		Username:      "admin",
+		Password:      "ValidPass123",
+		PasswordBytes: zeroed,
+	})
+	if err == nil {
+		t.Fatal("expected NewClientWithOptions to reject zeroed PasswordBytes even when Password string is valid")
+	}
+}
+
+func TestAcquireAuthToken_AutoTargetRecordsLoginFailedErrAfter400Then401(t *testing.T) {
+	var loginCalls int32
+	srv := newMockServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mgmt/shared/authn/login":
+			atomic.AddInt32(&loginCalls, 1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if _, hasProvider := body["loginProviderName"]; hasProvider {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":400,"message":"unknown loginProviderName tmos"}`))
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"code":401,"message":"invalid credentials"}`))
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	c, err := NewClientWithOptions(ClientOptions{
+		Host:       u.Hostname(),
+		Port:       port,
+		Username:   "admin",
+		Password:   "WrongPass123",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClientWithOptions failed: %v", err)
+	}
+	c.Scheme = "http"
+	defer c.Zero()
+
+	// First request triggers 401 -> login(tmos)=400 -> login(no-provider)=401 -> caches loginFailedErr.
+	req1, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, c.BaseURL()+"/mgmt/tm/sys/ready", nil)
+	resp1, err := c.doWithAuth(req1)
+	if err != nil {
+		t.Fatalf("unexpected transport error: %v", err)
+	}
+	_ = resp1.Body.Close()
+
+	if got := atomic.LoadInt32(&loginCalls); got != 2 {
+		t.Fatalf("expected 2 login attempts (tmos 400 + fallback 401), got %d", got)
+	}
+	c.authMu.Lock()
+	cachedErr := c.loginFailedErr
+	c.authMu.Unlock()
+	if cachedErr == nil || !strings.Contains(cachedErr.Error(), "401") {
+		t.Fatalf("expected c.loginFailedErr to cache HTTP 401 error, got %v", cachedErr)
+	}
+
+	// Second request on same client must NOT re-post credentials to /mgmt/shared/authn/login.
+	req2, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, c.BaseURL()+"/mgmt/tm/sys/version", nil)
+	resp2, err := c.doWithAuth(req2)
+	if err != nil {
+		t.Fatalf("unexpected transport error on second call: %v", err)
+	}
+	_ = resp2.Body.Close()
+
+	if got := atomic.LoadInt32(&loginCalls); got != 2 {
+		t.Fatalf("expected loginFailedErr cache to prevent further login attempts, got %d total login calls", got)
+	}
+}

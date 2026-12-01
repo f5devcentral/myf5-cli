@@ -263,7 +263,8 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 		if err := ValidateAppliancePassword(opts.Password); err != nil {
 			return nil, err
 		}
-	} else if len(opts.PasswordBytes) > 0 {
+	}
+	if len(opts.PasswordBytes) > 0 {
 		if err := ValidateAppliancePassword(string(opts.PasswordBytes)); err != nil {
 			return nil, err
 		}
@@ -496,9 +497,10 @@ func (c *Client) CheckReadyWithKind(ctx context.Context) (string, error) {
 				return "", fmt.Errorf("authentication failed on %s (HTTP 401): verify appliance username and password", c.Host)
 			}
 		}
-		// When explicitly targeting BIG-IQ, also probe documented public BIG-IQ API endpoints
-		// in case webd blocks internal /mgmt/shared/echo on hardened BIG-IQ 8.x builds.
-		if isBigIQTarget(c.TargetType) {
+		// When explicitly targeting BIG-IQ or when token auth was negotiated via
+		// /mgmt/shared/authn/login, also probe documented public BIG-IQ API endpoints
+		// in case webd blocks internal /mgmt/shared/echo on hardened or unconfigured BIG-IQ 8.x builds.
+		if isBigIQTarget(c.TargetType) || c.hasAuthToken() {
 			for _, pubEndpoint := range []string{"/mgmt/cm/system/machineid-resolver", "/mgmt/shared/failover-state"} {
 				if code, pubErr := probeOK(pubEndpoint); pubErr == nil {
 					if code == http.StatusOK {
@@ -1114,6 +1116,15 @@ func (e *authHTTPStatusError) Error() string {
 	return fmt.Sprintf("login failed with HTTP %d: %s", e.statusCode, e.message)
 }
 
+func (c *Client) hasAuthToken() bool {
+	if c == nil {
+		return false
+	}
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	return len(c.authToken) > 0
+}
+
 func (c *Client) hasClientCert() bool {
 	if c == nil || c.HTTPClient == nil {
 		return false
@@ -1275,17 +1286,20 @@ func (c *Client) acquireAuthTokenLocked(ctx context.Context) error {
 		return err
 	}
 
-	// Default (BIG-IP or auto): try standard TMOS provider first; if rejected with 400/401
+	// Default (BIG-IP or auto): try standard TMOS provider first; if rejected with 400/401/403
 	// (e.g. auto-detecting a BIG-IQ whose local provider is "local", not "tmos"), retry without loginProviderName.
 	tok, refTok, status, err := c.postAuthTokenPayload(ctx, loginURL, tmosPayload)
 	if err == nil {
 		c.storeTokensLocked(tok, refTok)
 		return nil
 	}
-	if status == http.StatusBadRequest || status == http.StatusUnauthorized {
-		if tok2, refTok2, _, err2 := c.postAuthTokenPayload(ctx, loginURL, bigiqPayload); err2 == nil {
+	if status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusForbidden {
+		if tok2, refTok2, status2, err2 := c.postAuthTokenPayload(ctx, loginURL, bigiqPayload); err2 == nil {
 			c.storeTokensLocked(tok2, refTok2)
 			return nil
+		} else if status2 == http.StatusUnauthorized || status2 == http.StatusForbidden {
+			c.loginFailedErr = err2
+			return err2
 		}
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {

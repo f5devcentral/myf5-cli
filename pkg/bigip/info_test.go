@@ -731,3 +731,71 @@ System Information
 		t.Errorf("got product %s, want BIG-IP", info.Product)
 	}
 }
+
+func TestInspectQKViewReader_PreservesCanonicalProductOverVirtualEdition(t *testing.T) {
+	buildOrderedTar := func(entries [][2]string) []byte {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		for _, e := range entries {
+			data := []byte(e[1])
+			if err := tw.WriteHeader(&tar.Header{Name: e[0], Mode: 0600, Size: int64(len(data))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	versionContent := "Product: BIG-IQ\nVersion: 8.4.2.3\nBuild: 0.0.8\nEdition: Final\n"
+	mcpContent := "<system_information>\n<bigip_chassis_serial_num>084528ec-cba0-beac-d277deccb9cc</bigip_chassis_serial_num>\n<platform>Z100</platform>\n<product>Virtual Edition</product>\n</system_information>\n"
+
+	for _, tc := range []struct {
+		name    string
+		entries [][2]string
+	}{
+		{"VERSION before mcp_module.xml", [][2]string{{"VERSION", versionContent}, {"mcp_module.xml", mcpContent}}},
+		{"mcp_module.xml before VERSION", [][2]string{{"mcp_module.xml", mcpContent}, {"VERSION", versionContent}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info, err := InspectQKViewReader(bytes.NewReader(buildOrderedTar(tc.entries)))
+			if err != nil {
+				t.Fatalf("InspectQKViewReader failed: %v", err)
+			}
+			if info.Product != "BIG-IQ" {
+				t.Errorf("Product = %q; want BIG-IQ (must not be clobbered by Virtual Edition)", info.Product)
+			}
+		})
+	}
+}
+
+func TestParseTmshOutput_IgnoresPlaceholderRegistrationKey(t *testing.T) {
+	out := `
+Sys::Hardware
+Chassis Information
+  Chassis Serial        084528ec-cba0-beac-d277deccb9cc
+Sys::Version
+Main Package
+  Product               BIG-IQ
+  Version               8.4.2.3
+  Build                 0.0.8
+  Edition               Final
+Sys::License
+  Registration Key      -
+`
+	info := parseTmshOutput(out)
+	if info.RegistrationKey != "" {
+		t.Errorf("expected empty RegistrationKey for unlicensed '-' placeholder, got %q", info.RegistrationKey)
+	}
+	if info.PreferredSerialNumber() != "084528ec-cba0-beac-d277deccb9cc" {
+		t.Errorf("unexpected PreferredSerialNumber: %q", info.PreferredSerialNumber())
+	}
+}

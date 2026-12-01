@@ -174,6 +174,7 @@ func SecureRedirectPolicy(req *http.Request, via []*http.Request) error {
 		if isCrossHost {
 			req.Header.Del("Authorization")
 			req.Header.Del("X-F5-Auth-Token")
+			req.Header.Del("X-Auth-Token")
 
 			if _, ok := via[0].URL.Query()["k"]; ok {
 				return fmt.Errorf("refusing cross-origin redirect that would leak query credentials")

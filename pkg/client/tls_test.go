@@ -106,13 +106,14 @@ func TestSecureRedirectPolicy(t *testing.T) {
 		t.Errorf("expected insecure downgrade to be rejected, got: %v", err)
 	}
 
-	// 2. Cross-host redirect strips Authorization & X-F5-Auth-Token
+	// 2. Cross-host redirect strips Authorization, X-F5-Auth-Token, and X-Auth-Token
 	crossHostReq, err := http.NewRequest(http.MethodGet, "https://other.example.com/cases", nil)
 	if err != nil {
 		t.Fatalf("NewRequest failed: %v", err)
 	}
 	crossHostReq.Header.Set("Authorization", "Bearer secret")
 	crossHostReq.Header.Set("X-F5-Auth-Token", "f5secret")
+	crossHostReq.Header.Set("X-Auth-Token", "f5os-secret-token")
 	err = SecureRedirectPolicy(crossHostReq, []*http.Request{origReq})
 	if err != nil {
 		t.Fatalf("unexpected redirect error: %v", err)
@@ -122,6 +123,9 @@ func TestSecureRedirectPolicy(t *testing.T) {
 	}
 	if crossHostReq.Header.Get("X-F5-Auth-Token") != "" {
 		t.Errorf("expected X-F5-Auth-Token header to be stripped on cross-host redirect")
+	}
+	if crossHostReq.Header.Get("X-Auth-Token") != "" {
+		t.Errorf("expected X-Auth-Token header to be stripped on cross-host redirect")
 	}
 
 	// 3. Cross-host redirect with query credential 'k' on original URL

@@ -785,3 +785,16 @@ func TestBuildSSHClientConfig_KnownHostsVerification(t *testing.T) {
 		t.Errorf("expected unrecorded lab host 198.51.100.99 to be accepted when strict mode is off, got: %v", err)
 	}
 }
+
+func TestBuildSSHClientConfig_RejectsZeroedPasswordBytesEvenWithPasswordString(t *testing.T) {
+	zeroed := make([]byte, 16)
+	_, err := BuildSSHClientConfig(SCPOptions{
+		Host:          "127.0.0.1",
+		Username:      "admin",
+		Password:      "ValidPass123",
+		PasswordBytes: zeroed,
+	})
+	if err == nil {
+		t.Fatal("expected BuildSSHClientConfig to reject zeroed PasswordBytes even when Password string is valid")
+	}
+}

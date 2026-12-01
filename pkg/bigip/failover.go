@@ -276,6 +276,9 @@ func newClientFromOptions(host string, opts TransferOptions, defaultPort int) *C
 	if err == nil {
 		return c
 	}
+	if len(pwBytes) > 0 {
+		auth.ZeroBytes(pwBytes)
+	}
 	c = NewClient(host, port, user, opts.Password)
 	c.TargetType = normalizeTargetType(opts.TargetType)
 	if opts.HTTPClient != nil {

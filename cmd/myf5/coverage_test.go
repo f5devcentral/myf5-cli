@@ -2028,9 +2028,9 @@ func TestRunStep1AutoDetectionOptions(t *testing.T) {
 	qkviewFile := filepath.Join(t.TempDir(), "autodetect.qkview")
 	createMockQKViewArchive(t, qkviewFile)
 
-	// Option 1: connect to host (using mock qkview path which getSystemInfoTarget supports)
+	// Option 1: connect to host (platform 1 = BIG-IP/BIG-IQ, auth 1 = Password, mock qkview path)
 	var out1 bytes.Buffer
-	in1 := bufio.NewReader(strings.NewReader("1\n" + qkviewFile + "\nadmin\n"))
+	in1 := bufio.NewReader(strings.NewReader("1\n1\n" + qkviewFile + "\nadmin\n1\n\n"))
 	opts1 := &CaseWizardOptions{}
 	step1, err := runStep1AutoDetection(ctx, in1, &out1, opts1)
 	if err != nil {
@@ -2046,7 +2046,7 @@ func TestRunStep1AutoDetectionOptions(t *testing.T) {
 		t.Errorf("expected ProductFamily=BIG-IP, got %q", opts1.ProductFamily)
 	}
 
-	// Option 1 with BIG-IQ QKView archive: must detect ProductFamily="BIG-IQ" and Product="BIG-IQ Centralized Management"
+	// Option 1 with BIG-IQ QKView archive: must map to MyF5 schema ProductFamily="BIG-IP" and Product="BIG-IQ"
 	bigiqQkviewFile := filepath.Join(t.TempDir(), "bigiq.qkview")
 	{
 		var buf bytes.Buffer
@@ -2064,14 +2064,14 @@ func TestRunStep1AutoDetectionOptions(t *testing.T) {
 		_ = os.WriteFile(bigiqQkviewFile, buf.Bytes(), 0600)
 	}
 	var outIQ bytes.Buffer
-	inIQ := bufio.NewReader(strings.NewReader("1\n" + bigiqQkviewFile + "\nadmin\n"))
+	inIQ := bufio.NewReader(strings.NewReader("1\n1\n" + bigiqQkviewFile + "\nadmin\n1\n\n"))
 	optsIQ := &CaseWizardOptions{}
 	stepIQ, err := runStep1AutoDetection(ctx, inIQ, &outIQ, optsIQ)
 	if err != nil || stepIQ != 2 {
 		t.Errorf("unexpected BIG-IQ step1 result: step=%d err=%v", stepIQ, err)
 	}
-	if optsIQ.ProductFamily != "BIG-IQ" || optsIQ.Product != "BIG-IQ Centralized Management" || optsIQ.SerialNumber != "iq-serial-777" {
-		t.Errorf("expected BIG-IQ family/product/serial, got %+v", optsIQ)
+	if optsIQ.ProductFamily != "BIG-IP" || optsIQ.Product != "BIG-IQ" || optsIQ.SerialNumber != "iq-serial-777" {
+		t.Errorf("expected BIG-IQ schema family=BIG-IP product=BIG-IQ serial=iq-serial-777, got %+v", optsIQ)
 	}
 
 	// Option 2: local qkview (with empty or invalid path)
@@ -2671,5 +2671,95 @@ func TestHandleAppliance_BIGIQReadyAndKnownHostsFlags(t *testing.T) {
 	})
 	if exited {
 		t.Errorf("expected `myf5 bigiq ready` to succeed without exiting non-zero, got code=%d", code)
+	}
+}
+
+func TestHandleAppliance_RemoteGeoIPRejectsAutoDetectedBIGIQ(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("BIGIP_HOST", "")
+	t.Setenv("BIGIQ_HOST", "")
+	t.Setenv("BIGIP_USER", "admin")
+	t.Setenv("BIGIP_PASSWORD", "BigIQPass123")
+	t.Setenv("BIGIQ_USER", "")
+	t.Setenv("BIGIQ_PASSWORD", "")
+
+	var bashCalled atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mgmt/shared/authn/login", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "loginProviderName") {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"status":"fail"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":{"token":"iq-auto-geoip-tok"}}`))
+	})
+	mux.HandleFunc("/mgmt/tm/sys/ready", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-F5-Auth-Token") != "iq-auto-geoip-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/mgmt/shared/failover-state", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-F5-Auth-Token") != "iq-auto-geoip-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"haStatus":{"currentState":"OPERATIONAL"}}`))
+	})
+	mux.HandleFunc("/mgmt/tm/util/bash", func(w http.ResponseWriter, r *http.Request) {
+		bashCalled.Store(true)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	client.SetDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			req, err := http.ReadRequest(bufio.NewReader(c2))
+			if err != nil {
+				return
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			resp := rec.Result()
+			resp.Close = true
+			_ = resp.Write(c2)
+		}()
+		return c1, nil
+	})
+	defer client.SetDialContext(nil)
+
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+
+	code, exited := runWithExitCapture(func() {
+		// Remote zip path (does not exist locally) on auto-detected BIG-IQ host
+		handleAppliance(ctx, "auto", []string{"geoip", "http://127.0.0.1", "/var/tmp/nonexistent-remote-geoip.zip", "--port", "80"})
+	})
+
+	_ = w.Close()
+	os.Stderr = origStderr
+	var errBuf bytes.Buffer
+	_, _ = io.Copy(&errBuf, r)
+	_ = r.Close()
+
+	if !exited || code != 1 {
+		t.Fatalf("expected remote geoip on auto-detected BIG-IQ to exit 1, got code=%d exited=%v stderr=%q", code, exited, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "only supported on BIG-IP appliances") {
+		t.Errorf("expected BIG-IP-only error in stderr, got %q", errBuf.String())
+	}
+	if bashCalled.Load() {
+		t.Error("remote geoip executed /mgmt/tm/util/bash on an auto-detected BIG-IQ appliance")
 	}
 }

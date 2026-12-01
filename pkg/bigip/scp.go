@@ -108,8 +108,13 @@ func BuildSSHClientConfig(opts SCPOptions) (*ssh.ClientConfig, error) {
 
 	// 1. Password authentication if provided
 	pw := opts.Password
-	if pw == "" && len(opts.PasswordBytes) > 0 {
-		pw = string(opts.PasswordBytes)
+	if len(opts.PasswordBytes) > 0 {
+		if err := ValidateAppliancePassword(string(opts.PasswordBytes)); err != nil {
+			return nil, err
+		}
+		if pw == "" {
+			pw = string(opts.PasswordBytes)
+		}
 	}
 	if pw != "" {
 		if err := ValidateAppliancePassword(pw); err != nil {
