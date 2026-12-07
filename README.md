@@ -36,7 +36,12 @@ myf5-cli/
 ├── cmd/
 │   └── myf5/
 │       ├── main.go             # Unified CLI entrypoint, flag parsing, signal handling
+│       ├── doctor.go           # 5-stage diagnostic audit & interactive credential setup
+│       ├── doctor_api.go       # MyF5, iHealth, and OAuth2 API diagnostic probes
+│       ├── f5os.go             # F5OS-A (rSeries) and F5OS-C (VELOS) CLI subcommands
+│       ├── ha.go               # Read-only HA cluster peer discovery & fan-out helpers
 │       ├── wizard.go           # Interactive case creation wizard & multiline text editor
+│       ├── wizard_ha.go        # HA peer selection & metadata integration for case wizard
 │       ├── interactive.go      # Interactive console REPL and catalog browser
 │       └── selector.go         # Terminal menu selector and download confirmation TUI
 ├── pkg/
@@ -51,8 +56,15 @@ myf5-cli/
 │   │   ├── upload.go           # iControl REST chunked file transfer & bash promotion
 │   │   ├── scp.go              # Native Go SCP streaming (upload & download) over SSH
 │   │   ├── geoip.go            # TMOS GeoIP extraction, RPM installation, and reload engine
+│   │   ├── ha.go               # Read-only CM device-group / HA peer discovery
 │   │   ├── lifecycle.go        # TMOS software (K5903) and hardware (K4309 / K13144) lifecycle evaluation
 │   │   └── failover.go         # Dual-protocol REST/SCP transport fallback engine
+│   ├── f5os/                   # F5OS-A (rSeries) & F5OS-C (VELOS) RESTCONF & SCP client
+│   │   ├── client.go           # F5OS RESTCONF client, auth, and readiness checks
+│   │   ├── info.go             # F5OS chassis/platform, software version, and serial inspection
+│   │   ├── qkview.go           # F5OS QKView generation, polling, and download
+│   │   ├── scp.go              # Native Go SCP streaming for F5OS images and diagnostics
+│   │   └── transfer.go         # F5OS image import, transfer, and status polling
 │   ├── logger/                 # Structured audit & debug logging with automatic secret scrubbing
 │   └── progress/               # Terminal progress bar and spinner rendering
 ├── scripts/

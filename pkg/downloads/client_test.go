@@ -3,9 +3,11 @@ package downloads
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -361,4 +363,337 @@ func TestDownloadsModels(t *testing.T) {
 	if len(hashes) != 3 {
 		t.Errorf("GetAllHashes() count = %d, want 3", len(hashes))
 	}
+}
+
+func TestDoGetWithFallback_Primary404IsTerminalAndRedacted(t *testing.T) {
+	const secretTok = "secret-bearer-token-404"
+	const secretKey = "secret-api-key-404"
+
+	primaryCalls := 0
+	fallbackCalls := 0
+
+	c := NewClientWithKey(secretTok, DefaultDownloadsFQDN, secretKey)
+	c.HTTPClient = &http.Client{
+		Transport: &mockRoundTripper{
+			fn: func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == LegacySupportFQDN {
+					fallbackCalls++
+					return nil, errors.New("fallback should not be called on primary 404")
+				}
+				primaryCalls++
+				if req.URL.Query().Get("k") != "" {
+					t.Errorf("primary request unexpectedly included k query param")
+				}
+				body := `{"fault":{"faultstring":"no route for /v1/downloads-management/v1/downloads/metadata; echoed=` + secretTok + `"}}`
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Header:     make(http.Header),
+				}, nil
+			},
+		},
+	}
+
+	_, err := c.GetMetadata(context.Background())
+	if err == nil {
+		t.Fatal("expected error on primary 404, got nil")
+	}
+	if primaryCalls != 1 {
+		t.Errorf("primaryCalls = %d, want 1", primaryCalls)
+	}
+	if fallbackCalls != 0 {
+		t.Errorf("fallbackCalls = %d, want 0 (404 on primary must be terminal)", fallbackCalls)
+	}
+
+	msg := err.Error()
+	if !strings.Contains(msg, DefaultDownloadsFQDN) || !strings.Contains(msg, "404") {
+		t.Errorf("expected primary host and 404 in error, got: %s", msg)
+	}
+	if !strings.Contains(msg, "no route for") {
+		t.Errorf("expected sanitized response body excerpt in error, got: %s", msg)
+	}
+	if strings.Contains(msg, secretTok) || strings.Contains(msg, secretKey) {
+		t.Errorf("error leaked secret token or API key: %s", msg)
+	}
+	if !strings.Contains(msg, "[REDACTED]") {
+		t.Errorf("expected [REDACTED] marker for echoed token, got: %s", msg)
+	}
+}
+
+func TestDoGetWithFallback_Primary403Fallback200(t *testing.T) {
+	const secretTok = "secret-bearer-token-403-ok"
+	const secretKey = "custom-k-param-403-ok"
+
+	var hosts []string
+	c := NewClientWithKey(secretTok, DefaultDownloadsFQDN, secretKey)
+	c.HTTPClient = &http.Client{
+		Transport: &mockRoundTripper{
+			fn: func(req *http.Request) (*http.Response, error) {
+				hosts = append(hosts, req.URL.Host)
+				if req.URL.Host == DefaultDownloadsFQDN {
+					if req.URL.Query().Get("k") != "" {
+						t.Errorf("primary request must not send k param")
+					}
+					return &http.Response{
+						StatusCode: http.StatusForbidden,
+						Body:       io.NopCloser(strings.NewReader(`{"message":"forbidden on primary"}`)),
+						Header:     make(http.Header),
+					}, nil
+				}
+				if req.URL.Host == LegacySupportFQDN {
+					if req.URL.Query().Get("k") != secretKey {
+						t.Errorf("fallback k = %q, want %q", req.URL.Query().Get("k"), secretKey)
+					}
+					if req.Header.Get("Authorization") != "Bearer "+secretTok {
+						t.Errorf("fallback missing bearer auth header")
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`{"data":{"productFamilies":[{"name":"BIG-IP","displayName":"BIG-IP"}]}}`)),
+						Header:     make(http.Header),
+					}, nil
+				}
+				return nil, errors.New("unexpected host: " + req.URL.Host)
+			},
+		},
+	}
+
+	meta, err := c.GetMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("expected fallback success, got error: %v", err)
+	}
+	if len(hosts) != 2 || hosts[0] != DefaultDownloadsFQDN || hosts[1] != LegacySupportFQDN {
+		t.Errorf("unexpected request sequence: %v", hosts)
+	}
+	if len(meta.Data.ProductFamilies) != 1 || meta.Data.ProductFamilies[0].Name != "BIG-IP" {
+		t.Errorf("unexpected metadata response: %+v", meta)
+	}
+}
+
+func TestDoGetWithFallback_Primary403Fallback404SurfacesBothAndRedacts(t *testing.T) {
+	cases := []struct {
+		name   string
+		apiKey string
+		secret string
+	}{
+		{name: "explicit APIKey", apiKey: "custom-secret-k-value", secret: "custom-secret-k-value"},
+		{name: "default LegacyKParam", apiKey: "", secret: LegacyKParam},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const secretTok = "secret-bearer-token-both-fail"
+			c := NewClientWithKey(secretTok, DefaultDownloadsFQDN, tc.apiKey)
+			c.HTTPClient = &http.Client{
+				Transport: &mockRoundTripper{
+					fn: func(req *http.Request) (*http.Response, error) {
+						if req.URL.Host == DefaultDownloadsFQDN {
+							return &http.Response{
+								StatusCode: http.StatusForbidden,
+								Body:       io.NopCloser(strings.NewReader(`{"error":"not entitled","token":"` + secretTok + `"}`)),
+								Header:     make(http.Header),
+							}, nil
+						}
+						if req.URL.Host == LegacySupportFQDN {
+							body := `{"fault":{"faultstring":"Unable to identify proxy for host: support and url: /downloads-management/v1/downloads/metadata?k=` + tc.secret + `","detail":{"errorcode":"messaging.adaptors.http.flow.ApplicationNotFound","token":"` + secretTok + `"}}}`
+							return &http.Response{
+								StatusCode: http.StatusNotFound,
+								Body:       io.NopCloser(strings.NewReader(body)),
+								Header:     make(http.Header),
+							}, nil
+						}
+						return nil, errors.New("unexpected host: " + req.URL.Host)
+					},
+				},
+			}
+
+			_, err := c.GetMetadata(context.Background())
+			if err == nil {
+				t.Fatal("expected error when both primary 403 and fallback 404 fail")
+			}
+
+			msg := err.Error()
+			// Must surface primary failure (host + status + body)
+			if !strings.Contains(msg, DefaultDownloadsFQDN) || !strings.Contains(msg, "403") || !strings.Contains(msg, "not entitled") {
+				t.Errorf("expected primary host, 403, and body in error, got: %s", msg)
+			}
+			// Must surface fallback failure (redacted URL + status + body)
+			wantFallbackURL := "https://" + LegacySupportFQDN + DownloadsPrefix + "/metadata?k=[REDACTED]"
+			if !strings.Contains(msg, wantFallbackURL) || !strings.Contains(msg, "404") || !strings.Contains(msg, "ApplicationNotFound") {
+				t.Errorf("expected redacted fallback URL (%s), 404, and body in error, got: %s", wantFallbackURL, msg)
+			}
+			// Must never leak token or API key / LegacyKParam
+			if strings.Contains(msg, secretTok) {
+				t.Errorf("error leaked bearer token: %s", msg)
+			}
+			if strings.Contains(msg, tc.secret) {
+				t.Errorf("error leaked API key / LegacyKParam: %s", msg)
+			}
+			if strings.Contains(msg, LegacyKParam) {
+				t.Errorf("error leaked LegacyKParam: %s", msg)
+			}
+		})
+	}
+}
+
+func TestDoLegacyFallback_TransportErrorRedactsKAndAPIKey(t *testing.T) {
+	const secretTok = "secret-bearer-transport"
+	const secretKey = "super-secret-k-param-xyz"
+
+	t.Run("via doGetWithFallback primary 403 then fallback transport error", func(t *testing.T) {
+		c := NewClientWithKey(secretTok, DefaultDownloadsFQDN, secretKey)
+		c.HTTPClient = &http.Client{
+			Transport: &mockRoundTripper{
+				fn: func(req *http.Request) (*http.Response, error) {
+					if req.URL.Host == DefaultDownloadsFQDN {
+						return &http.Response{
+							StatusCode: http.StatusForbidden,
+							Body:       io.NopCloser(strings.NewReader(`{"message":"account lacks entitlement"}`)),
+							Header:     make(http.Header),
+						}, nil
+					}
+					return nil, errors.New("dial tcp 198.51.100.1:443: connect: connection refused for key=" + secretKey + " token=" + secretTok)
+				},
+			},
+		}
+
+		_, err := c.GetMetadata(context.Background())
+		if err == nil {
+			t.Fatal("expected error on fallback transport failure")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, DefaultDownloadsFQDN) || !strings.Contains(msg, "403") {
+			t.Errorf("expected primary 403 preserved in error, got: %s", msg)
+		}
+		if !strings.Contains(msg, "https://"+LegacySupportFQDN+DownloadsPrefix+"/metadata?k=[REDACTED]") {
+			t.Errorf("expected redacted fallback URL in error, got: %s", msg)
+		}
+		if strings.Contains(msg, secretKey) || strings.Contains(msg, secretTok) || strings.Contains(msg, LegacyKParam) {
+			t.Errorf("error leaked secret in transport error: %s", msg)
+		}
+	})
+
+	t.Run("direct url.Error from RoundTrip preserves errors.Is without unwrapping raw URL", func(t *testing.T) {
+		c := NewClientWithKey(secretTok, DefaultDownloadsFQDN, secretKey)
+		c.HTTPClient = &http.Client{
+			Transport: &mockRoundTripper{
+				fn: func(req *http.Request) (*http.Response, error) {
+					return nil, &url.Error{
+						Op:  "Get",
+						URL: req.URL.String(),
+						Err: context.DeadlineExceeded,
+					}
+				},
+			},
+		}
+
+		_, err := c.doLegacyFallback(context.Background(), "/test/path")
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("expected errors.Is(err, context.DeadlineExceeded) to be true, got %v", err)
+		}
+		if unwrapped := errors.Unwrap(err); unwrapped != nil {
+			t.Errorf("expected errors.Unwrap(err) == nil so raw *url.Error cannot leak, got %v", unwrapped)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, secretKey) || strings.Contains(msg, secretTok) {
+			t.Errorf("error leaked secret: %s", msg)
+		}
+		if !strings.Contains(msg, "https://"+LegacySupportFQDN+"/test/path?k=[REDACTED]") {
+			t.Errorf("expected redacted query param in error, got: %s", msg)
+		}
+	})
+}
+
+func TestDoGetWithFallback_PrimaryReadErrorAndCanceledContext(t *testing.T) {
+	t.Run("primary 200 read error surfaces primary failure instead of nil", func(t *testing.T) {
+		c := NewClientWithKey("tok", DefaultDownloadsFQDN, "k")
+		c.AutoFallback = false
+		c.HTTPClient = &http.Client{
+			Transport: &mockRoundTripper{
+				fn: func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(errReader{}),
+						Header:     make(http.Header),
+					}, nil
+				},
+			},
+		}
+
+		_, err := c.GetMetadata(context.Background())
+		if err == nil {
+			t.Fatal("expected error when reading 200 response body fails, got nil")
+		}
+		if !strings.Contains(err.Error(), DefaultDownloadsFQDN) || !strings.Contains(err.Error(), "200") {
+			t.Errorf("expected primary host and 200 read failure detail, got: %v", err)
+		}
+	})
+
+	t.Run("canceled context skips fallback and preserves context.Canceled", func(t *testing.T) {
+		fallbackCalled := false
+		c := NewClientWithKey("tok", DefaultDownloadsFQDN, "k")
+		c.HTTPClient = &http.Client{
+			Transport: &mockRoundTripper{
+				fn: func(req *http.Request) (*http.Response, error) {
+					if req.URL.Host == LegacySupportFQDN {
+						fallbackCalled = true
+					}
+					return nil, context.Canceled
+				},
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := c.GetMetadata(ctx)
+		if err == nil {
+			t.Fatal("expected error on canceled context")
+		}
+		if fallbackCalled {
+			t.Errorf("fallback should not be called when context is canceled")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("expected errors.Is(err, context.Canceled) = true, got %v", err)
+		}
+	})
+
+	t.Run("long error body scrubs token before truncating", func(t *testing.T) {
+		const secretTok = "very-secret-boundary-token-0123456789"
+		prefix := strings.Repeat("a", maxErrorBodyExcerptBytes-10)
+		body := prefix + secretTok + strings.Repeat("b", 200)
+
+		c := NewClientWithKey(secretTok, DefaultDownloadsFQDN, "k")
+		c.HTTPClient = &http.Client{
+			Transport: &mockRoundTripper{
+				fn: func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Body:       io.NopCloser(strings.NewReader(body)),
+						Header:     make(http.Header),
+					}, nil
+				},
+			},
+		}
+
+		_, err := c.GetMetadata(context.Background())
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, secretTok) || strings.Contains(msg, "very-secret-boundary") {
+			t.Errorf("partial or full token leaked across truncation boundary: %s", msg)
+		}
+		if !strings.HasSuffix(msg, "...") {
+			t.Errorf("expected truncated excerpt suffix '...', got: %s", msg)
+		}
+	})
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) {
+	return 0, errors.New("simulated stream read error")
 }

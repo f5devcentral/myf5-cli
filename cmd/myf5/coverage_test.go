@@ -6,10 +6,18 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +27,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/term"
 
@@ -439,6 +448,7 @@ func TestHasDefaultSSHAuth(t *testing.T) {
 }
 
 func TestHandleDoctor(t *testing.T) {
+	isolateTestCredentials(t)
 	// Help flag
 	handleDoctor(context.Background(), []string{"--help"})
 	handleDoctor(context.Background(), []string{"-h"})
@@ -1241,6 +1251,7 @@ func TestHandleAppliance_ComprehensiveFlags(t *testing.T) {
 }
 
 func TestHandleDownloads_FlagsAndBrowse(t *testing.T) {
+	isolateTestCredentials(t)
 	// Browse command requires terminal TTY
 	code, exited := runWithExitCapture(func() {
 		handleDownloads(context.Background(), []string{"browse"})
@@ -1410,6 +1421,22 @@ func TestSubcommandAliasesAndInteractive(t *testing.T) {
 	}
 }
 
+func isolateTestCredentials(t *testing.T) {
+	t.Helper()
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("APPDATA", tmpHome)
+	t.Setenv("F5_CREDENTIALS_FILE", "")
+	t.Setenv("F5_CLIENT_ID", "")
+	t.Setenv("F5_CLIENT_SECRET", "")
+	t.Setenv("F5_API_KEY", "")
+	t.Setenv("IHEALTH_CLIENT_ID", "")
+	t.Setenv("IHEALTH_CLIENT_SECRET", "")
+	t.Setenv("F5_AUTH_FQDN", "")
+	t.Setenv("F5_OAUTH_AUDIENCE", "")
+}
+
 func newInMemoryPipeDialer(handler http.Handler) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		c1, c2 := net.Pipe()
@@ -1431,6 +1458,7 @@ func newInMemoryPipeDialer(handler http.Handler) func(context.Context, string, s
 }
 
 func TestHandleCases_AdditionalBranches(t *testing.T) {
+	isolateTestCredentials(t)
 	// wizard / new action with cancel input in Step 5
 	cancelLines := []string{
 		"3",                 // Step 1: skip auto-detect
@@ -1518,6 +1546,7 @@ func TestHandleCases_AdditionalBranches(t *testing.T) {
 }
 
 func TestHandleDownloads_AuthBranches(t *testing.T) {
+	isolateTestCredentials(t)
 	// With credentials set, calling families/lines/versions/containers/files triggers getDownloadsClient
 	var authHits atomic.Int64
 	mockMux := http.NewServeMux()
@@ -1561,6 +1590,7 @@ func TestHandleDownloads_AuthBranches(t *testing.T) {
 }
 
 func TestHandleIHealth_AuthBranches(t *testing.T) {
+	isolateTestCredentials(t)
 	// With credentials set, list triggers authentication
 	var authHits atomic.Int64
 	mockMux := http.NewServeMux()
@@ -2274,6 +2304,7 @@ func TestApplianceReadyExitCode(t *testing.T) {
 }
 
 func TestHandleCasesUsageAndErrors(t *testing.T) {
+	isolateTestCredentials(t)
 	ctx := context.Background()
 
 	// Empty args -> usage
@@ -2294,6 +2325,7 @@ func TestHandleCasesUsageAndErrors(t *testing.T) {
 }
 
 func TestHandleIHealthUsageAndErrors(t *testing.T) {
+	isolateTestCredentials(t)
 	ctx := context.Background()
 
 	// Empty args -> usage
@@ -2314,6 +2346,7 @@ func TestHandleIHealthUsageAndErrors(t *testing.T) {
 }
 
 func TestHandleCasesWithMockServer(t *testing.T) {
+	isolateTestCredentials(t)
 	mockMux := http.NewServeMux()
 	mockMux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -2421,6 +2454,7 @@ func TestHandleCasesWithMockServer(t *testing.T) {
 }
 
 func TestHandleIHealthWithMockServer(t *testing.T) {
+	isolateTestCredentials(t)
 	mockMux := http.NewServeMux()
 	mockMux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -2761,5 +2795,259 @@ func TestHandleAppliance_RemoteGeoIPRejectsAutoDetectedBIGIQ(t *testing.T) {
 	}
 	if bashCalled.Load() {
 		t.Error("remote geoip executed /mgmt/tm/util/bash on an auto-detected BIG-IQ appliance")
+	}
+}
+
+func newInMemoryPipeTLSDialer(t *testing.T, handler http.Handler, dnsNames ...string) func(context.Context, string, string) (net.Conn, error) {
+	t.Helper()
+
+	caPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed generating test CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{Organization: []string{"myf5 test CA"}, CommonName: "myf5 test CA"},
+		NotBefore:             time.Now().Add(-1 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caPriv.PublicKey, caPriv)
+	if err != nil {
+		t.Fatalf("failed creating test CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("failed parsing test CA cert: %v", err)
+	}
+	caFile := filepath.Join(t.TempDir(), "test-ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0600); err != nil {
+		t.Fatalf("failed writing test CA bundle: %v", err)
+	}
+	t.Setenv("MYF5_CA_BUNDLE", caFile)
+
+	srvPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed generating server key: %v", err)
+	}
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{Organization: []string{"myf5 test server"}, CommonName: dnsNames[0]},
+		DNSNames:     dnsNames,
+		NotBefore:    time.Now().Add(-1 * time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvPriv.PublicKey, caPriv)
+	if err != nil {
+		t.Fatalf("failed creating server cert: %v", err)
+	}
+	srvKeyBytes, err := x509.MarshalECPrivateKey(srvPriv)
+	if err != nil {
+		t.Fatalf("failed marshaling server key: %v", err)
+	}
+	srvTLSCert, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: srvKeyBytes}),
+	)
+	if err != nil {
+		t.Fatalf("failed creating server TLS keypair: %v", err)
+	}
+
+	tlsCfg := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{srvTLSCert},
+		NextProtos:   []string{"http/1.1"},
+	}
+
+	plainDialer := newInMemoryPipeDialer(handler)
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if !strings.HasSuffix(addr, ":443") {
+			return plainDialer(ctx, network, addr)
+		}
+		c1, c2 := net.Pipe()
+		go func() {
+			tlsConn := tls.Server(c2, tlsCfg)
+			defer tlsConn.Close()
+			req, err := http.ReadRequest(bufio.NewReader(tlsConn))
+			if err != nil {
+				return
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			resp := rec.Result()
+			resp.Close = true
+			_ = resp.Write(tlsConn)
+		}()
+		return c1, nil
+	}
+}
+
+func TestHandleDownloadsWithMockServer(t *testing.T) {
+	isolateTestCredentials(t)
+	client.ClearGlobalProxy()
+	t.Cleanup(client.ClearGlobalProxy)
+	t.Setenv("NO_PROXY", "*")
+	t.Setenv("MYF5_PROXY", "")
+	t.Setenv("F5_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("http_proxy", "")
+
+	var authHits atomic.Int64
+	var metadataHits atomic.Int64
+	var productHits atomic.Int64
+
+	mockMux := http.NewServeMux()
+	mockMux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		authHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "mock-downloads-token",
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		})
+	})
+	mockMux.HandleFunc(downloads.DownloadsPrefix+"/metadata", func(w http.ResponseWriter, r *http.Request) {
+		metadataHits.Add(1)
+		if r.Method != http.MethodGet {
+			t.Errorf("expected GET for metadata, got %s", r.Method)
+		}
+		if r.URL.Path != "/v1/downloads-management/v1/downloads/metadata" {
+			t.Errorf("unexpected metadata path: %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer mock-downloads-token" {
+			t.Errorf("unexpected Authorization header: %q", r.Header.Get("Authorization"))
+		}
+		if r.URL.Query().Get("k") != "" {
+			t.Errorf("k query param must not be sent to primary downloads api, got %q", r.URL.Query().Get("k"))
+		}
+		resp := downloads.DownloadsMetadataResponse{}
+		resp.Data.ProductFamilies = []downloads.ProductFamily{
+			{
+				Name:        "BIG-IP",
+				DisplayName: "F5 BIG-IP",
+				ProductLines: []downloads.ProductLine{
+					{Name: "big-ip_v17.x", DisplayName: "BIG-IP v17.x"},
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	mockMux.HandleFunc(downloads.DownloadsPrefix+"/product/BIG-IP/big-ip_v17.x", func(w http.ResponseWriter, r *http.Request) {
+		productHits.Add(1)
+		if r.Method != http.MethodGet {
+			t.Errorf("expected GET for product versions, got %s", r.Method)
+		}
+		if r.URL.Path != "/v1/downloads-management/v1/downloads/product/BIG-IP/big-ip_v17.x" {
+			t.Errorf("unexpected product path: %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer mock-downloads-token" {
+			t.Errorf("unexpected Authorization header: %q", r.Header.Get("Authorization"))
+		}
+		if r.URL.Query().Get("k") != "" {
+			t.Errorf("k query param must not be sent to primary downloads api, got %q", r.URL.Query().Get("k"))
+		}
+		resp := downloads.ProductVersionsResponse{}
+		resp.Data.ProductVersions = []downloads.ProductVersion{
+			{
+				Name:        "17.5.1",
+				ReleaseDate: "2024-05-15",
+				Containers: []downloads.Container{
+					{
+						Name:        "17.5.1",
+						Type:        "Release",
+						Description: "Base Software",
+						Files: []downloads.FileItem{
+							{Name: "BIGIP-17.5.1.iso", FileSize: 1048576, Description: "BIG-IP Base ISO"},
+						},
+					},
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	mockMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request path: %s", r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	dialer := newInMemoryPipeTLSDialer(t, mockMux, downloads.DefaultDownloadsFQDN, downloads.LegacySupportFQDN)
+	client.SetDialContext(dialer)
+	t.Cleanup(func() { client.SetDialContext(nil) })
+
+	t.Setenv("F5_CLIENT_ID", "test-client")
+	t.Setenv("F5_CLIENT_SECRET", "test-secret")
+	t.Setenv("F5_AUTH_FQDN", "http://auth.test")
+
+	captureStdout := func(fn func()) string {
+		orig := os.Stdout
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("failed to create stdout pipe: %v", err)
+		}
+		os.Stdout = w
+		defer func() { os.Stdout = orig }()
+		fn()
+		_ = w.Close()
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		_ = r.Close()
+		return buf.String()
+	}
+
+	ctx := context.Background()
+
+	outFamilies := captureStdout(func() {
+		handleDownloads(ctx, []string{"families"})
+	})
+	if !strings.Contains(outFamilies, "BIG-IP") {
+		t.Errorf("expected families output to contain BIG-IP, got %q", outFamilies)
+	}
+
+	outLines := captureStdout(func() {
+		handleDownloads(ctx, []string{"lines", "BIG-IP"})
+	})
+	if !strings.Contains(outLines, "big-ip_v17.x") {
+		t.Errorf("expected lines output to contain big-ip_v17.x, got %q", outLines)
+	}
+
+	outVersions := captureStdout(func() {
+		handleDownloads(ctx, []string{"versions", "BIG-IP", "big-ip_v17.x"})
+	})
+	if !strings.Contains(outVersions, "17.5.1") {
+		t.Errorf("expected versions output to contain 17.5.1, got %q", outVersions)
+	}
+
+	outContainers := captureStdout(func() {
+		handleDownloads(ctx, []string{"containers", "BIG-IP", "big-ip_v17.x", "17.5.1"})
+	})
+	if !strings.Contains(outContainers, "Base Software") {
+		t.Errorf("expected containers output to contain Base Software, got %q", outContainers)
+	}
+
+	outFiles := captureStdout(func() {
+		handleDownloads(ctx, []string{"files", "BIG-IP", "big-ip_v17.x", "17.5.1", "17.5.1"})
+	})
+	if !strings.Contains(outFiles, "BIGIP-17.5.1.iso") {
+		t.Errorf("expected files output to contain BIGIP-17.5.1.iso, got %q", outFiles)
+	}
+
+	if authHits.Load() != 5 {
+		t.Errorf("expected 5 auth hits, got %d", authHits.Load())
+	}
+	if metadataHits.Load() != 2 {
+		t.Errorf("expected 2 metadata hits (families + lines), got %d", metadataHits.Load())
+	}
+	if productHits.Load() != 3 {
+		t.Errorf("expected 3 product hits (versions + containers + files), got %d", productHits.Load())
 	}
 }
