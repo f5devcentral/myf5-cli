@@ -1,12 +1,11 @@
 # Session Handoff
 
-State of the repository as handed over. Everything described here is merged to `main`; nothing is left uncommitted or unpushed.
+State of the repository on `main`.
 
 ## Start here
 
-1. **`go test -race ./...` does not currently pass clean.** Four tests in `cmd/myf5` fail against the live MyF5 API rate limit. This is pre-existing and tracked in **#45**. See [Known-red tests](#known-red-tests) before you treat a red suite as your own regression — the repo's contributor rules ask for a green suite, and that is currently not achievable without fixing #45 first.
-2. **A test-harness landmine exists in `cmd/myf5`** that produces CI failures naming the wrong test. See **#44**. It cost a full CI cycle in this session.
-3. The original reported bug (**#41**, `downloads browse` 404) is **still open**. The diagnosis changed — see [Open investigation](#open-investigation).
+1. **`go test -race ./...` passes 100% clean offline** across all 10 packages (resolved **#45** and **#44**, plus `probeGetJSON` transport-error query-key scrubbing).
+2. **`downloads` fallback diagnostics updated (#41)** — `api.software.downloads.f5.com` `404` responses are now terminal, `403`/transport fallback errors preserve both primary and redacted fallback details, and live `./bin/myf5 downloads families` confirmed `HTTP 200` catalog retrieval from `api.software.downloads.f5.com`.
 
 ## What shipped
 
@@ -49,53 +48,34 @@ It now adds stage 4 (real OAuth2 exchange, MyF5 and iHealth separately) and stag
 
 Security properties to preserve: all probes are `GET`s or token requests; response bodies are scrubbed of the bearer token before display (an upstream reflecting the credential back would otherwise have `doctor` print it); the `k` usage key never appears in output. All three have regression tests.
 
-## Known-red tests
+## Resolved test & watchdog issues (#44, #45)
 
-These four fail reproducibly on a clean `main` with no local changes:
-
-- `TestHandleDownloads_FlagsAndBrowse`
-- `TestHandleCases_AdditionalBranches`
-- `TestHandleCasesUsageAndErrors`
-- `TestHandleIHealthUsageAndErrors`
-
-They call the **live** MyF5 API and hit its ~10 req/min rate limit, so they also depend on credentials and account entitlement. Verified pre-existing by stashing all session work and re-running. Tracked in **#45**; `pkg/downloads/client_test.go` is the mock-server model to follow.
-
-Everything else passes: `gofmt -l .` clean, `go vet ./...` clean on native, `GOOS=windows` and `GOOS=linux`, and all `pkg/...` suites green.
-
-## The `cmd/myf5` test landmine (#44)
-
-`runMain` starts a goroutine that calls `os.Exit(130)` ten seconds after its context is cancelled. Four tests call `runMain`, so that goroutine outlives them and can kill the test binary mid-run.
-
-Because `os.Exit` bypasses the test framework, the failure **names no test** — you get a `=== RUN` line with no matching result, then `[TIMEOUT] Graceful shutdown timed out`. The test named in the log is the *victim*, not the cause.
-
-In this session a new test that took ~8s of wall-clock was blamed for a CI failure it did not cause. If you add a slow test to `cmd/myf5`, expect this. Fix options are in #44.
+- **#45 (Resolved — hermetic offline tests)**: `isolateTestCredentials(t)` in `cmd/myf5/coverage_test.go` isolates `HOME`/`USERPROFILE`/`APPDATA` and clears `F5_*`/`IHEALTH_*` env vars across `TestHandleDownloads_FlagsAndBrowse`, `TestHandleCases_AdditionalBranches`, `TestHandleCasesUsageAndErrors`, `TestHandleIHealthUsageAndErrors`, `TestHandleDoctor`, auth-branch tests, and mock-server tests. `TestHandleDownloadsWithMockServer` and `cmd/myf5/doctor_api_test.go` use `newInMemoryPipeDialer` / `newInMemoryPipeTLSDialer` so `go test -race ./...` passes 100% offline across all 10 packages with zero credentials.
+- **`doctor` `?k=` transport-error leak (Resolved)**: `probeGetJSON` (`cmd/myf5/doctor_api.go`) now scrubs URL query parameters, userinfo, `?k=`/`&k=` parameters, and bearer tokens via `scrubProbeError`/`sanitizeURLForError` before formatting transport or URL errors.
+- **#44 (Resolved — `runMain` shutdown watchdog)**: `runMain` (`cmd/myf5/main.go`) closes `done := make(chan struct{})` before `defer stop()` cancels `ctx` on normal return, disarming the 10-second `os.Exit(130)` watchdog while preserving production forced-exit behavior when a cancelled shutdown hangs past `shutdownWatchdogTimeout`. Deterministic unit tests in `cmd/myf5/main_test.go` cover normal return, hung shutdown (`forceExitFunc(130)`), and pre-timeout shutdown completion.
 
 ## Open investigation
 
-**#41 — `downloads browse` returns a gateway 404.** Still open; the diagnosis moved.
+**#41 — `downloads browse` returns a gateway 404 (fixed on `main`).**
 
-Running the new `doctor` against the live APIs returns **HTTP 200** from the downloads catalog on the primary host. The original report showed the *fallback* host (`support.apis.f5.com`), which `doGetWithFallback` only reaches when the primary returns 403 or 404. That points at an **account/entitlement-specific** failure rather than a universally broken path — but it is unconfirmed, because the fallback logic still discards the primary's status code.
+- `docs/openapi.json` (lines 369–660, 8456–8529) confirms all `/v1/downloads-management/v1/downloads/*` routes target `api.software.downloads.f5.com` with `bearerAuth` (no `?k=`), where `404` is a genuine endpoint response (e.g., `405_Response_NO_FILE`) and `403` is `downloads_403_Response`. Meanwhile `support.apis.f5.com` serves `/case-management/v1/cases*` and rejects `/downloads-management/v1/downloads/...` with Apigee `ApplicationNotFound`.
+- `doGetWithFallback` (`pkg/downloads/client.go`) now treats primary HTTP `404` as terminal (never masked by fallback to `support.apis.f5.com`), fixes the primary `200 OK` body-read-error fallthrough, skips fallback when `ctx` is canceled or timed out, and on `403`/transport fallback failure returns both the primary host status/body and the redacted fallback error (`?k=[REDACTED]`, scrubbing `*url.Error`, `c.Token`, `c.APIKey`, and `LegacyKParam`).
 
-Open questions, unchanged:
-- What does the **primary** host actually return? Still swallowed by the fallback.
-- Does the legacy host need a different path prefix? Both are sent the same `DownloadsPrefix`, and the gateway `faultstring` suggests the legacy host does not route the `/v1`-prefixed path — so the fallback could not have succeeded regardless.
-- Should a primary 404 trigger fallback at all? 403 (entitlement) and 404 (wrong path) are different failures.
+- Live `./bin/myf5 downloads families` confirmed `HTTP 200` catalog retrieval from `api.software.downloads.f5.com`.
 
-**Next step:** have the original reporter re-run `myf5 doctor` on current `main`. Stage 5 names the failing host and status directly, which should settle entitlement vs. routing.
+## Issue status
 
-## Open issues
-
-| # | Title |
-| :--- | :--- |
-| **41** | `downloads browse` gateway 404 — doctor blind spot fixed, root cause still open |
-| **44** | `runMain` shutdown watchdog can kill the test binary, naming the wrong test |
-| **45** | Four `cmd/myf5` tests call the live MyF5 API and fail on its rate limit |
+| # | Title | Status |
+| :--- | :--- | :--- |
+| **41** | `downloads browse` gateway 404 — primary errors surfaced, `404` terminal | Fixed on `main` (primary `404` terminal, primary `403` + fallback errors both surfaced; live `./bin/myf5 downloads families` confirmed `HTTP 200` from `api.software.downloads.f5.com`) |
+| **44** | `runMain` shutdown watchdog disarmed on normal return | Fixed on `main` |
+| **45** | All `cmd/myf5` tests isolated & offline via in-memory mock dialers | Fixed on `main` |
 
 ## Repo conventions worth knowing
 
 From `CONTRIBUTING_AI.md`, plus a local `AGENTS.md` that is **gitignored** (`.gitignore:186`) and therefore not in your checkout — its rules are reproduced here:
 
-- Match CI before pushing: `gofmt -l .` silent, `go vet ./...` clean on native **plus** `GOOS=windows go vet ./...` and `GOOS=linux go vet ./...`, and `go test -race ./...` (modulo #45). CI runs the race suite on Linux, macOS and Windows.
+- Match CI before pushing: `gofmt -l .` silent, `go vet ./...` clean on native **plus** `GOOS=windows go vet ./...` and `GOOS=linux go vet ./...`, and `go test -race ./...`. CI runs the race suite on Linux, macOS and Windows.
 - Keep Unix-only code and tests behind build tags or `_unix` files.
 - Don't create releases or tags, and don't force-push, unless asked.
 - Security is paramount: choose the secure option by default, and flag existing insecure patterns (`SkipTLSVerify: true`, `ssh.InsecureIgnoreHostKey()`) rather than copying them.

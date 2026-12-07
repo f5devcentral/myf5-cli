@@ -187,9 +187,9 @@ All MyF5 Software Downloads API endpoints are served from `https://api.software.
 The leading `/v1` represents the API gateway route version and the inner `/v1` represents the Downloads service version (defined in `downloads.DownloadsPrefix`).
 
 ### Client Architecture
-- **Authoritative Endpoint**: `myf5-cli` connects to `https://api.software.downloads.f5.com` by default.
-- **Authentication & Gateway Fallback**: Requests authenticate using the OAuth 2.0 Bearer token (`F5_CLIENT_ID` / `F5_CLIENT_SECRET`, `audience=api://ciam-api-myf5`, `scope=myf5_scope`) without a `k` query parameter on the primary endpoint, and automatically include `F5_API_KEY` (`?k=<APIKey>`) if fallback gateway routing is invoked.
+- **Authoritative Endpoint**: `myf5-cli` connects to `https://api.software.downloads.f5.com` by default, serving `/v1/downloads-management/v1/downloads/...` with OAuth 2.0 Bearer token authentication (`F5_CLIENT_ID` / `F5_CLIENT_SECRET`, `audience=api://ciam-api-myf5`, `scope=myf5_scope`) and **no `k` query parameter**.
+- **Primary `404` vs `403` / Transport Fallback**: HTTP `404` from `api.software.downloads.f5.com` is terminal and is never masked by fallback (since `support.apis.f5.com` serves `/case-management/v1/cases*` and returns Apigee `ApplicationNotFound` for `/downloads-management/v1/downloads/...`). When `AutoFallback` is enabled and the primary host returns HTTP `403` or encounters a transport/read error, `myf5-cli` retries against `support.apis.f5.com` with `?k=<APIKey>` (`F5_API_KEY` or `api_key` in `~/.f5api_credentials`); if the fallback request also fails, the returned error surfaces **both** the primary host status/response and the redacted fallback error (`?k=[REDACTED]`).
 - **OAuth 2.0 CIAM Alignment**:
   - Primary token issuer (Auth0): `https://idp.identity.f5.com/oauth/token`
   - Dedicated Okta CIAM authorization server: `https://identity.account.f5.com/oauth2/ausp95yxb4ShxMGvW357/v1/token` with scope `myf5_scope` and audience `api://ciam-api-myf5`.
-- **Resilience & Rate-Limit Backoff**: Automatically retries transient HTTP `429 Too Many Requests` responses with backoff and supports fallback routing if required.
+- **Resilience & Rate-Limit Backoff**: Automatically retries transient HTTP `429 Too Many Requests` responses on the fallback path with backoff and supports transport fallback when eligible.

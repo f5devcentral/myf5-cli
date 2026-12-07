@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"myf5-cli/pkg/client"
 )
 
 // The whole point of these probes is to tell an auth failure apart from a
@@ -67,6 +70,9 @@ func TestDescribeHTTPStatusTruncatesBody(t *testing.T) {
 }
 
 func TestProbeGetJSONClassifiesResponses(t *testing.T) {
+	client.ClearGlobalProxy()
+	t.Setenv("NO_PROXY", "*")
+
 	for _, tc := range []struct {
 		name       string
 		code       int
@@ -78,16 +84,16 @@ func TestProbeGetJSONClassifiesResponses(t *testing.T) {
 		{"rate limited", http.StatusTooManyRequests, "WARN"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			client.SetDialContext(newInMemoryPipeDialer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet {
 					t.Errorf("doctor probes must be read-only, got %s", r.Method)
 				}
 				w.WriteHeader(tc.code)
 				_, _ = w.Write([]byte(`{"ok":false}`))
-			}))
-			defer srv.Close()
+			})))
+			t.Cleanup(func() { client.SetDialContext(nil) })
 
-			got := probeGetJSON(context.Background(), srv.URL, "test-token", "Probe")
+			got := probeGetJSON(context.Background(), "http://doctor.test", "test-token", "Probe")
 			if got.Status != tc.wantStatus {
 				t.Errorf("got %q, want %q (detail: %s)", got.Status, tc.wantStatus, got.Detail)
 			}
@@ -99,18 +105,20 @@ func TestProbeGetJSONClassifiesResponses(t *testing.T) {
 // into an issue, even when the endpoint fails.
 func TestProbeGetJSONNeverLeaksToken(t *testing.T) {
 	const secret = "super-secret-token-value"
+	client.ClearGlobalProxy()
+	t.Setenv("NO_PROXY", "*")
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client.SetDialContext(newInMemoryPipeDialer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Bearer "+secret {
 			t.Errorf("expected bearer token to be sent, got %q", got)
 		}
 		w.WriteHeader(http.StatusUnauthorized)
 		// Hostile server reflecting the token back in its body.
 		_, _ = w.Write([]byte(`{"error":"bad token ` + secret + `"}`))
-	}))
-	defer srv.Close()
+	})))
+	t.Cleanup(func() { client.SetDialContext(nil) })
 
-	res := probeGetJSON(context.Background(), srv.URL, secret, "Probe")
+	res := probeGetJSON(context.Background(), "http://doctor.test", secret, "Probe")
 	if strings.Contains(res.Detail+res.Remediation, secret) {
 		t.Errorf("probe output leaked the token: %s", res.Detail)
 	}
@@ -119,25 +127,31 @@ func TestProbeGetJSONNeverLeaksToken(t *testing.T) {
 func TestProbeGetJSONSendsCustomAccept(t *testing.T) {
 	const vendor = "application/vnd.f5.ihealth.api+json"
 	var seen string
+	client.ClearGlobalProxy()
+	t.Setenv("NO_PROXY", "*")
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client.SetDialContext(newInMemoryPipeDialer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = r.Header.Get("Accept")
 		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
+	})))
+	t.Cleanup(func() { client.SetDialContext(nil) })
 
-	probeGetJSON(context.Background(), srv.URL, "t", "Probe", vendor)
+	probeGetJSON(context.Background(), "http://doctor.test", "t", "Probe", vendor)
 	if seen != vendor {
 		t.Errorf("expected Accept %q, got %q", vendor, seen)
 	}
 }
 
 func TestProbeGetJSONHandlesUnreachableHost(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	url := srv.URL
-	srv.Close() // force a connection error
+	client.ClearGlobalProxy()
+	t.Setenv("NO_PROXY", "*")
 
-	res := probeGetJSON(context.Background(), url, "t", "Probe")
+	client.SetDialContext(func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("dial tcp 127.0.0.1:443: connect: connection refused")
+	})
+	t.Cleanup(func() { client.SetDialContext(nil) })
+
+	res := probeGetJSON(context.Background(), "http://unreachable.test/probe", "t", "Probe")
 	if res.Status != "FAIL" {
 		t.Errorf("expected FAIL for an unreachable host, got %q", res.Status)
 	}
@@ -150,16 +164,62 @@ func TestProbeGetJSONHandlesUnreachableHost(t *testing.T) {
 // reproduce the request URL in its output.
 func TestProbeGetJSONNeverLeaksQueryKey(t *testing.T) {
 	const apiKey = "UKKD3Vxv7NHrM3QmYk8Fk2mZnLtljAKX"
+	client.ClearGlobalProxy()
+	t.Setenv("NO_PROXY", "*")
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	client.SetDialContext(newInMemoryPipeDialer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"fault":"not routed"}`))
-	}))
-	defer srv.Close()
+	})))
+	t.Cleanup(func() { client.SetDialContext(nil) })
 
-	res := probeGetJSON(context.Background(), srv.URL+"/cases?k="+apiKey, "tok", "Support cases API")
+	res := probeGetJSON(context.Background(), "http://doctor.test/cases?k="+apiKey, "tok", "Support cases API")
 	if strings.Contains(res.Detail+res.Remediation, apiKey) {
 		t.Errorf("probe output leaked the API usage key: %s", res.Detail)
+	}
+}
+
+// When the HTTP transport itself fails (DNS, firewall, proxy), Go's *url.Error
+// embeds the full request URL including ?k=<apiKey>. probeGetJSON must scrub
+// query parameters and bearer tokens before surfacing the error.
+func TestProbeGetJSONNeverLeaksQueryKeyOnTransportError(t *testing.T) {
+	const apiKey = "UKKD3Vxv7NHrM3QmYk8Fk2mZnLtljAKX"
+	const bearerToken = "super-secret-bearer-token-xyz"
+	client.ClearGlobalProxy()
+	t.Setenv("NO_PROXY", "*")
+
+	client.SetDialContext(func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("dial tcp 192.0.2.1:443: connect: connection refused")
+	})
+	t.Cleanup(func() { client.SetDialContext(nil) })
+
+	res := probeGetJSON(
+		context.Background(),
+		"http://support.test/case-management/v1/cases/metadata?k="+apiKey,
+		bearerToken,
+		"Support cases API",
+	)
+	if res.Status != "FAIL" {
+		t.Errorf("expected FAIL on transport error, got %q", res.Status)
+	}
+	if res.Remediation == "" {
+		t.Error("expected non-empty remediation on transport error")
+	}
+	combined := res.Detail + "\n" + res.Remediation
+	if strings.Contains(combined, apiKey) {
+		t.Errorf("probe output leaked the API usage key on transport error: %s", res.Detail)
+	}
+	if strings.Contains(combined, "?k=") {
+		t.Errorf("probe output leaked query parameter on transport error: %s", res.Detail)
+	}
+	if strings.Contains(combined, bearerToken) {
+		t.Errorf("probe output leaked bearer token on transport error: %s", res.Detail)
+	}
+	if !strings.Contains(res.Detail, "/case-management/v1/cases/metadata") {
+		t.Errorf("expected scrubbed detail to preserve endpoint path, got %q", res.Detail)
+	}
+	if !strings.Contains(res.Detail, "connection refused") {
+		t.Errorf("expected scrubbed detail to preserve underlying transport cause, got %q", res.Detail)
 	}
 }
 

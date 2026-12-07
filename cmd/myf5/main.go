@@ -42,6 +42,15 @@ func versionString() string {
 	return fmt.Sprintf("myf5-cli version %s (Go %s / %s-%s)", Version, strings.TrimPrefix(runtime.Version(), "go"), runtime.GOOS, runtime.GOARCH)
 }
 
+var (
+	shutdownWatchdogTimeout = 10 * time.Second
+	forceExitFunc           = os.Exit
+	signalNotifyContext     = func(parent context.Context) (context.Context, context.CancelFunc) {
+		return signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	}
+	executeSubcommandFunc = executeSubcommand
+)
+
 func main() {
 	runMain(os.Args)
 }
@@ -84,25 +93,43 @@ func runMain(rawArgs []string) {
 	}
 
 	// Set up graceful SIGINT / SIGTERM context for one-shot command execution
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signalNotifyContext(context.Background())
 	defer stop()
+
+	// Disarm the shutdown watchdog before stop() cancels ctx on normal return.
+	done := make(chan struct{})
+	defer close(done)
 
 	// Handle cancellation: first signal cancels context gracefully, allowing deferred file
 	// flushing and network connection teardown; second signal forces immediate exit.
+	watchdogTimeout := shutdownWatchdogTimeout
+	forceExit := forceExitFunc
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-done:
+			return
+		case <-ctx.Done():
+		}
+		select {
+		case <-done:
+			return
+		default:
+		}
+
 		sigChan := make(chan os.Signal, 1)
 		signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 		defer signal.Stop(sigChan)
 
 		select {
+		case <-done:
+			return
 		case <-sigChan:
 			fmt.Fprintln(os.Stderr, "\n[FORCED] Aborted immediately by user.")
-			os.Exit(130)
-		case <-time.After(10 * time.Second):
+			forceExit(130)
+		case <-time.After(watchdogTimeout):
 			// Safety net: if cleanup takes longer than 10s, force exit
 			fmt.Fprintln(os.Stderr, "\n[TIMEOUT] Graceful shutdown timed out; exiting.")
-			os.Exit(130)
+			forceExit(130)
 		}
 	}()
 
@@ -110,7 +137,7 @@ func runMain(rawArgs []string) {
 	args := cleanArgs[1:]
 
 	logger.Get().Info("Invoking command %s", subcommand)
-	executeSubcommand(ctx, subcommand, args)
+	executeSubcommandFunc(ctx, subcommand, args)
 }
 
 // extractProxyFlag extracts --proxy <url> or --proxy=<url> from an argument slice,

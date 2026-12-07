@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -200,17 +203,67 @@ func probeToken(ctx context.Context, clientID string, secret []byte, scope, labe
 	return token, probeResult{Status: "PASS", Detail: fmt.Sprintf("%s: token acquired (expires per IdP policy)", label)}
 }
 
+var queryKeyParamRe = regexp.MustCompile(`([?&])k=[^&\s"']+`)
+
+// scrubProbeError strips URL query parameters (such as the `k` API usage key)
+// and bearer tokens from transport or URL errors before formatting them into
+// operator-visible diagnostics.
+func scrubProbeError(err error, rawURL, token string) string {
+	if err == nil {
+		return ""
+	}
+
+	sanitized := err
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		sanitized = &url.Error{
+			Op:  urlErr.Op,
+			URL: sanitizeURLForError(urlErr.URL),
+			Err: urlErr.Err,
+		}
+	}
+
+	msg := sanitized.Error()
+	if parsed, pErr := url.Parse(rawURL); pErr == nil && parsed.RawQuery != "" {
+		msg = strings.ReplaceAll(msg, "?"+parsed.RawQuery, "")
+	} else if idx := strings.IndexByte(rawURL, '?'); idx >= 0 {
+		msg = strings.ReplaceAll(msg, rawURL[idx:], "")
+	}
+	msg = queryKeyParamRe.ReplaceAllString(msg, "${1}k=[REDACTED]")
+	if token != "" {
+		msg = strings.ReplaceAll(msg, token, "[REDACTED]")
+	}
+	return msg
+}
+
+func sanitizeURLForError(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
+			return raw[:idx]
+		}
+		return raw
+	}
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.User = nil
+	return u.String()
+}
+
 // probeGetJSON issues one authenticated read-only GET and classifies the result.
 //
 // The request is always a GET and is only ever sent to the F5 API hosts listed
 // by the caller, so running doctor can never change server-side state.
-func probeGetJSON(ctx context.Context, url, token, label string, accept ...string) probeResult {
+func probeGetJSON(ctx context.Context, rawURL, token, label string, accept ...string) probeResult {
 	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return probeResult{Status: "FAIL", Detail: fmt.Sprintf("%s: %v", label, err)}
+		return probeResult{Status: "FAIL", Detail: fmt.Sprintf("%s: %s", label, scrubProbeError(err, rawURL, token))}
 	}
 	acceptHeader := "application/json"
 	if len(accept) > 0 && accept[0] != "" {
@@ -225,7 +278,7 @@ func probeGetJSON(ctx context.Context, url, token, label string, accept ...strin
 	if err != nil {
 		return probeResult{
 			Status:      "FAIL",
-			Detail:      fmt.Sprintf("%s: %v", label, err),
+			Detail:      fmt.Sprintf("%s: %s", label, scrubProbeError(err, rawURL, token)),
 			Remediation: "The request did not complete. Check egress, DNS and proxy settings for this host.",
 		}
 	}

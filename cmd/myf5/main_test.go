@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"myf5-cli/pkg/cases"
 )
@@ -295,5 +296,148 @@ func TestDetectApplianceKind_DoesNotZeroCallerPasswordBytes(t *testing.T) {
 	}
 	if string(pwBytes) != pw {
 		t.Fatalf("detectApplianceKind corrupted caller pwBytes: got %q (len=%d), want %q", string(pwBytes), len(pwBytes), pw)
+	}
+}
+
+func TestRunMain_DisarmsWatchdogOnNormalReturn(t *testing.T) {
+	origTimeout := shutdownWatchdogTimeout
+	origForceExit := forceExitFunc
+	defer func() {
+		shutdownWatchdogTimeout = origTimeout
+		forceExitFunc = origForceExit
+	}()
+
+	exitCh := make(chan int, 1)
+	shutdownWatchdogTimeout = 20 * time.Millisecond
+	forceExitFunc = func(code int) {
+		select {
+		case exitCh <- code:
+		default:
+		}
+	}
+
+	runMain([]string{"myf5", "version"})
+
+	timer := time.NewTimer(60 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case code := <-exitCh:
+		t.Fatalf("expected shutdown watchdog to be disarmed on normal return, but forceExitFunc(%d) was called", code)
+	case <-timer.C:
+	}
+}
+
+func TestRunMain_WatchdogForcesExitOnHungShutdown(t *testing.T) {
+	origTimeout := shutdownWatchdogTimeout
+	origForceExit := forceExitFunc
+	origSignalNotify := signalNotifyContext
+	origExecSubcmd := executeSubcommandFunc
+	defer func() {
+		shutdownWatchdogTimeout = origTimeout
+		forceExitFunc = origForceExit
+		signalNotifyContext = origSignalNotify
+		executeSubcommandFunc = origExecSubcmd
+	}()
+
+	exitCh := make(chan int, 1)
+	startedCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	runDoneCh := make(chan struct{})
+	cancelCh := make(chan context.CancelFunc, 1)
+
+	shutdownWatchdogTimeout = 20 * time.Millisecond
+	forceExitFunc = func(code int) {
+		select {
+		case exitCh <- code:
+		default:
+		}
+	}
+	signalNotifyContext = func(parent context.Context) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(parent)
+		cancelCh <- cancel
+		return ctx, cancel
+	}
+	executeSubcommandFunc = func(ctx context.Context, subcommand string, args []string) {
+		close(startedCh)
+		<-releaseCh
+	}
+
+	go func() {
+		defer close(runDoneCh)
+		runMain([]string{"myf5", "version"})
+	}()
+
+	<-startedCh
+	cancel := <-cancelCh
+	cancel()
+
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case code := <-exitCh:
+		if code != 130 {
+			t.Fatalf("expected forceExitFunc(130), got %d", code)
+		}
+	case <-timer.C:
+		close(releaseCh)
+		<-runDoneCh
+		t.Fatal("timed out waiting for shutdown watchdog to invoke forceExitFunc(130)")
+	}
+
+	close(releaseCh)
+	<-runDoneCh
+}
+
+func TestRunMain_DisarmsWatchdogWhenShutdownCompletesBeforeTimeout(t *testing.T) {
+	origTimeout := shutdownWatchdogTimeout
+	origForceExit := forceExitFunc
+	origSignalNotify := signalNotifyContext
+	origExecSubcmd := executeSubcommandFunc
+	defer func() {
+		shutdownWatchdogTimeout = origTimeout
+		forceExitFunc = origForceExit
+		signalNotifyContext = origSignalNotify
+		executeSubcommandFunc = origExecSubcmd
+	}()
+
+	exitCh := make(chan int, 1)
+	startedCh := make(chan struct{})
+	runDoneCh := make(chan struct{})
+	cancelCh := make(chan context.CancelFunc, 1)
+
+	shutdownWatchdogTimeout = 80 * time.Millisecond
+	forceExitFunc = func(code int) {
+		select {
+		case exitCh <- code:
+		default:
+		}
+	}
+	signalNotifyContext = func(parent context.Context) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(parent)
+		cancelCh <- cancel
+		return ctx, cancel
+	}
+	executeSubcommandFunc = func(ctx context.Context, subcommand string, args []string) {
+		close(startedCh)
+		<-ctx.Done()
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	go func() {
+		defer close(runDoneCh)
+		runMain([]string{"myf5", "version"})
+	}()
+
+	<-startedCh
+	cancel := <-cancelCh
+	cancel()
+	<-runDoneCh
+
+	timer := time.NewTimer(120 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case code := <-exitCh:
+		t.Fatalf("expected watchdog to disarm when shutdown finishes before timeout, but forceExitFunc(%d) was called", code)
+	case <-timer.C:
 	}
 }
