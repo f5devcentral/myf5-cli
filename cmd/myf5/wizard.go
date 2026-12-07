@@ -61,6 +61,27 @@ var (
 		}
 		return fetchF5OSSystemInfo(ctx, host, creds, pwBytes, method, insecure)
 	}
+
+	// wizardDetectHAPeers performs read-only HA peer detection for Step 1.
+	// It never changes any device's active/standby role.
+	wizardDetectHAPeers = func(ctx context.Context, host, user string, pwBytes []byte) (*bigip.HAGroup, error) {
+		pw := ""
+		if len(pwBytes) > 0 {
+			pw = string(pwBytes)
+		}
+		c, err := bigip.NewClientWithOptions(bigip.ClientOptions{
+			Host:          host,
+			Username:      user,
+			Password:      pw,
+			PasswordBytes: cloneSecretBytes(pwBytes),
+			TargetType:    "BIG-IP",
+		})
+		if err != nil {
+			return nil, err
+		}
+		defer c.Zero()
+		return c.DiscoverHAPeers(ctx)
+	}
 )
 
 // detectSystemTimezone returns an F5-compatible timezone string, e.g. "(GMT -05:00) EST".
@@ -1143,6 +1164,14 @@ func runStep1AutoDetectionWithSchema(ctx context.Context, reader *bufio.Reader, 
 						}
 					}
 					fmt.Fprintln(out)
+
+					if haErr := promptWizardHAPeers(ctx, reader, out, host, user, pwBytes, opts); haErr != nil {
+						if errors.Is(haErr, ErrWizardBack) {
+							// Re-run Step 1 so the operator can change the host.
+							return 1, nil
+						}
+						return 0, haErr
+					}
 				}
 			}
 		}
