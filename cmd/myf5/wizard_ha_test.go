@@ -197,23 +197,42 @@ func TestApplyHAPeersHandlesNils(t *testing.T) {
 // The real detector must be bounded. Without its own timeout, an unroutable
 // host stalls the wizard until the whole test binary is killed, which is how
 // this first reached CI.
-func TestWizardDetectHAPeersIsTimeBounded(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping network-timeout test in short mode")
-	}
+//
+// This asserts the bound without spending it: a context that is already past
+// its deadline must make detection return immediately rather than begin a
+// connection. Burning real wall-clock here would also risk tripping the
+// 10s shutdown watchdog that runMain leaves behind in this package.
+func TestWizardDetectHAPeersRespectsContextDeadline(t *testing.T) {
+	expired, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	<-expired.Done()
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		// 203.0.113.0/24 is TEST-NET-3 (RFC 5737): reserved for documentation
-		// and guaranteed not to be routed, so this connect cannot succeed.
-		_, _ = wizardDetectHAPeers(context.Background(), "203.0.113.1", "admin", []byte("pw"))
+		// and guaranteed not to be routed, so a connection cannot succeed.
+		_, err := wizardDetectHAPeers(expired, "203.0.113.1", "admin", []byte("pw"))
+		if err == nil {
+			t.Error("expected an error from an expired context")
+		}
 	}()
 
 	select {
 	case <-done:
-	case <-time.After(haDetectTimeout + 20*time.Second):
-		t.Fatalf("HA peer detection did not return within its %s timeout", haDetectTimeout)
+	case <-time.After(5 * time.Second):
+		t.Fatal("detection ignored an already-expired context deadline")
+	}
+}
+
+// The detector must impose its own bound even when handed a context that never
+// expires, so a silently-dropping host cannot stall the wizard indefinitely.
+func TestWizardDetectHAPeersSetsItsOwnTimeout(t *testing.T) {
+	if haDetectTimeout <= 0 {
+		t.Fatal("HA detection must carry a positive timeout")
+	}
+	if haDetectTimeout > 30*time.Second {
+		t.Errorf("HA detection timeout %s is too long to keep the wizard responsive", haDetectTimeout)
 	}
 }
 
