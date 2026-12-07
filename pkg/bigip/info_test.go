@@ -614,11 +614,11 @@ func TestSystemInfo_SummaryPlatformEnrichment(t *testing.T) {
 	}
 	info4.PopulateCaseAttributes()
 	sum4 := info4.Summary()
-	if info4.CaseAttributes["productFamily"] != "BIG-IQ" {
-		t.Errorf("CaseAttributes[productFamily] = %q; want BIG-IQ", info4.CaseAttributes["productFamily"])
+	if info4.CaseAttributes["productFamily"] != "BIG-IP" {
+		t.Errorf("CaseAttributes[productFamily] = %q; want BIG-IP", info4.CaseAttributes["productFamily"])
 	}
-	if info4.CaseAttributes["product"] != "BIG-IQ Centralized Management" {
-		t.Errorf("CaseAttributes[product] = %q; want BIG-IQ Centralized Management", info4.CaseAttributes["product"])
+	if info4.CaseAttributes["product"] != "BIG-IQ" {
+		t.Errorf("CaseAttributes[product] = %q; want BIG-IQ", info4.CaseAttributes["product"])
 	}
 	if !strings.Contains(sum4, "Platform:           Z100 (BIG-IQ Virtual Edition)") {
 		t.Errorf("Summary() did not enrich Z100 as BIG-IQ Virtual Edition:\n%s", sum4)

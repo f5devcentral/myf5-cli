@@ -48,7 +48,7 @@ The `client_secret` is shown once at creation. Copy it straight into `~/.f5api_c
 iHealth does **not** use your MyF5 client credentials. It is a distinct OAuth resource server (`api://ciam-api-ihealth`), and a MyF5 client holds no grant on it — using one produces:
 
 ```
-403 Client "..." is not authorized to access resource server "api://ciam-api-myf5".
+403 Client "..." is not authorized to access resource server "api://ciam-api-ihealth".
 ```
 
 Per F5 article **K000130498**, generate a dedicated pair at [ihealth.f5.com/qkview-analyzer/settings](https://ihealth.f5.com/qkview-analyzer/settings) → **API Token** → **Generate New Credentials**.
@@ -122,13 +122,27 @@ Verify a new key end to end with:
 myf5 doctor
 ```
 
+### Interactive `myf5 doctor` Credential Setup & Configuration
+`myf5 doctor` audits cloud credentials, HTTP/SOCKS5 proxies, and reachability across all 8 F5 cloud service endpoints.
+
+- **Automatic Interactive Prompting:** When run interactively on a terminal (TTY) and credentials are missing, `myf5 doctor` automatically offers to guide you through credential entry, prompting for MyF5 (`client_id`, `client_secret`) and optional iHealth (`ihealth_client_id`, `ihealth_client_secret`) credentials, saving them directly to `~/.f5api_credentials` (or `%USERPROFILE%\.f5api_credentials` on Windows).
+- **Direct Configuration Mode (`myf5 doctor --configure`):**
+  Launch interactive credential configuration directly (supported aliases: `--init`, `--setup`, `init`, `configure`, `setup`):
+  ```bash
+  myf5 doctor --configure
+  myf5 doctor --configure --profile production
+  ```
+  This creates or updates credentials for the selected profile while preserving all other profiles and keys. Secrets are entered securely with terminal echo suppressed via `golang.org/x/term` (`term.ReadPassword`) and zeroed in memory after use (`auth.ZeroBytes`).
+- **Non-Interactive Audit Mode (`myf5 doctor --no-prompt`):**
+  Forces non-interactive read-only audit mode even when executed on an interactive TTY (headless CI pipelines and pipes are always non-interactive).
+
 ---
 
 ## Credential Storage Options
 
-### 1. Credentials File (`~/.f5api_credentials`)
+### 1. Credentials File (`~/.f5api_credentials` or `%USERPROFILE%\.f5api_credentials`)
 
-`myf5` supports INI-style credential profiles in `~/.f5api_credentials`:
+`myf5` supports INI-style credential profiles stored in `~/.f5api_credentials` on macOS/Linux or `%USERPROFILE%\.f5api_credentials` (with fallback to `%APPDATA%\f5\credentials`) on Windows:
 
 ```ini
 [default]
@@ -146,13 +160,21 @@ client_id = lab_oauth2_client_id
 client_secret = lab_oauth2_client_secret
 ```
 
-#### POSIX File Permissions
+#### POSIX File Permissions (macOS & Linux)
 - Recommended file permission: `0600` (`-rw-------`).
 - `myf5` permits `0640` and `0644` with a security warning if the file is world-readable (`perm & 0004 != 0`).
 - **World-writable files (`perm & 0002 != 0`) are strictly rejected** to prevent unauthorized credential tampering.
 
 ```bash
 chmod 600 ~/.f5api_credentials
+```
+
+#### Windows NTFS Protected DACLs
+On Windows, `myf5` writes credentials atomically to `%USERPROFILE%\.f5api_credentials` and automatically locks down file permissions using native Windows API calls (`golang.org/x/sys/windows` `SetNamedSecurityInfo` with `PROTECTED_DACL_SECURITY_INFORMATION`). This removes inherited access control entries (ACEs) and grants `GENERIC_READ | GENERIC_WRITE` exclusively to the current user's security identifier (SID) — providing the exact Windows NTFS equivalent of POSIX `chmod 600`.
+
+To verify or manually apply this NTFS ACL lockdown on Windows via PowerShell / CMD:
+```cmd
+icacls "%USERPROFILE%\.f5api_credentials" /inheritance:r /grant:r "%USERNAME%:(R,W)"
 ```
 
 #### Profile Selection
@@ -189,7 +211,7 @@ When set, environment variables take precedence over profile files.
 
 ### 3. BIG-IP & BIG-IQ Appliance Credentials, SSH `known_hosts` & TLS Controls
 
-When managing BIG-IP TMOS or BIG-IQ Centralized Management appliances via `myf5 bigip`, `myf5 bigiq`, `myf5 ready`, `myf5 info`, `myf5 serial`, `myf5 qkview`, `myf5 push`, `myf5 pull`, `myf5 geoip`, or post-download push flags (`--push`):
+When managing BIG-IP TMOS or BIG-IQ appliances via `myf5 bigip`, `myf5 bigiq`, `myf5 ready`, `myf5 info`, `myf5 serial`, `myf5 qkview`, `myf5 push`, `myf5 pull`, `myf5 geoip`, or post-download push flags (`--push`):
 
 - **Username Resolution**:
   - Command flag: `-u`, `--user <username>` or `--push-user <username>`.
@@ -209,7 +231,7 @@ When managing BIG-IP TMOS or BIG-IQ Centralized Management appliances via `myf5 
     ```
     In non-interactive environments (cron, headless CI/CD), if the password is not provided via environment variables or SSH keys, `myf5` halts execution with exit code `1` rather than hanging.
   - **F5 K2873 Character Policy & Shell Quoting**:
-    Appliance passwords follow the **F5 K2873** specification: alphanumeric characters and all 32 allowed special characters (`!`, `@`, `#`, `$`, `%`, `^`, `&`, `*`, `(`, `)`, `` ` ``, `~`, `-`, `+`, `=`, `[`, `]`, `{`, `}`, `;`, `’`, `:`, `"`, `'`, `.`, `/`, `<`, `>`, `|`, `\`, `?`, `_`) are supported. Whitespace and control characters are prohibited. When exporting passwords containing shell-active special characters (such as `!`, `$`, `` ` ``, `\`, or `"`) in `bash` or `zsh`, wrap the value in **single quotes** to prevent shell expansion:
+    Appliance passwords follow the **F5 K2873** specification: alphanumeric characters and all 32 allowed special characters (`!`, `@`, `#`, `$`, `%`, `^`, `&`, `*`, `(`, `)`, `` ` ``, `~`, `-`, `+`, `=`, `[`, `]`, `{`, `}`, `;`, `'`, `:`, `"`, `'`, `.`, `/`, `<`, `>`, `|`, `\`, `?`, `_`) are supported. Whitespace and control characters are prohibited. When exporting passwords containing shell-active special characters (such as `!`, `$`, `` ` ``, `\`, or `"`) in `bash` or `zsh`, wrap the value in **single quotes** to prevent shell expansion:
     ```bash
     export BIGIP_PASSWORD='MyP@ssw0rd!$`123'
     ```
@@ -222,18 +244,41 @@ When managing BIG-IP TMOS or BIG-IQ Centralized Management appliances via `myf5 
   4. **Password / PAM Fallback**: Uses password or interactive prompt if no keys are found.
 
 - **SSH `known_hosts` Host-Key Verification**:
-  - **Flags**: `--known-hosts <path>` (on `info`, `serial`, `qkview`, `push`, `pull`, `geoip`, and `bigip`/`bigiq` subcommands) and `--push-known-hosts <path>` (on `downloads get --push` and `downloads browse --push`).
+  - **Flags**: `--known-hosts <path>` (on `info`, `serial`, `qkview`, `push`, `pull`, `geoip`, and `bigip`/`bigiq` subcommands) and `--push-known-hosts <path>` (on `downloads get --push`).
   - **Environment Variables**: `BIGIP_KNOWN_HOSTS`, `BIGIQ_KNOWN_HOSTS`, `MYF5_SSH_KNOWN_HOSTS`.
   - **Strict Mode (`MYF5_STRICT_HOST_KEY_CHECKING=1` / `true` / `yes`)**: Enforces strict OpenSSH `known_hosts` verification before sending credentials—rejecting unknown, mismatched, and `@revoked` host keys.
   - **Default Mode (when strict mode is not set)**: Checks `~/.ssh/known_hosts` if present and rejects any key mismatch or `@revoked` marker before credentials are sent, while allowing unknown ephemeral lab hosts if no entry matches.
 
 - **TLS Verification, PQC Hybrid Suites & Custom Root CA Bundles**:
   - **Cloud APIs**: Always enforce TLS 1.2–1.3 (`pkg/client.SecureTLSConfig` with PQC hybrid `X25519MLKEM768` and 256-bit AEAD cipher suites).
-  - **Appliance iControl REST**: Defaults to `SkipTLSVerify: true` for self-signed management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is set, or mTLS (`--cert` / `--cert-key`, `BIGIP_CERT` / `BIGIP_KEY`, `BIGIQ_CERT` / `BIGIQ_KEY`) is used.
+  - **Appliance iControl REST**: Defaults to `SkipTLSVerify: true` for self-signed management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is set (even when mTLS `--cert` / `--cert-key` is used).
   - **Custom Root CA Bundle (`MYF5_CA_BUNDLE` / `SSL_CERT_FILE`)**: Loads a custom PEM root CA bundle (e.g., corporate TLS inspection CA or private lab CA) into `SecureTLSConfig` across macOS, Linux, and Windows.
 
 > [!IMPORTANT]
 > **TMOS User Shell Requirements for SCP**: On BIG-IP TMOS, the `admin` user is configured with `tmsh` shell by default (`Terminal Access: tmsh`), which restricts SCP operations to whitelisted directories (`/var/tmp/`). To transfer files directly to `/shared/images/` or system directories via SCP, either authenticate as `root` (which defaults to `bash`), grant the user Advanced Shell (`bash`) terminal access (`tmsh modify auth user <username> shell bash`), or utilize `--method icontrol` which operates independent of the user's interactive shell.
+
+---
+
+### 4. F5OS Appliance Credentials (rSeries & VELOS), SSH `known_hosts` & Strict TLS Controls
+
+When managing F5OS-A (rSeries) or F5OS-C (VELOS System Controller and Chassis Partition) systems via `myf5 f5os`:
+
+- **Dedicated Environment Variables**:
+  - `F5OS_USER`: Administrative username (default: `"admin"`).
+  - `F5OS_PASSWORD`: Administrative password.
+  - `F5OS_PORT`: RESTCONF management port (default: `8888`, with automatic fallback to `443` on F5OS 1.8.0+).
+  - `F5OS_SSH_PORT`: ConfD / SCP SSH management port (default: `22`).
+  - `F5OS_KEY`: SSH private key path for SCP and ConfD CLI commands (`ssh -T`).
+  - `F5OS_KNOWN_HOSTS`: Custom `known_hosts` file for F5OS SSH verification.
+  - `F5OS_CA_CERT`: Path to a custom CA certificate PEM file for RESTCONF TLS validation.
+  - `F5OS_TLS_PIN`: Expected SHA-256 fingerprint of the F5OS management certificate for strict TLS pinning.
+  - `F5OS_CERT` / `F5OS_CERT_KEY`: Client certificate and private key for RESTCONF mTLS authentication.
+
+- **Strict Security Defaults on F5OS**:
+  Unlike legacy BIG-IP management interfaces, `myf5 f5os` enforces **strict security by default**:
+  1. **Strict TLS Verification by Default**: RESTCONF connections strictly verify the F5OS HTTPS certificate against system roots, `MYF5_CA_BUNDLE`, or `--ca-cert <path>`. To trust self-signed appliance certificates safely without disabling verification, pass the certificate's SHA-256 fingerprint via `--tls-pin <sha256>` or `$F5OS_TLS_PIN`. Insecure TLS is permitted only when explicitly requested via `--insecure` for lab environments.
+  2. **Strict SSH `known_hosts` Verification by Default**: SSH/SCP connections to F5OS enforce strict host key checking by default using `~/.ssh/known_hosts`, `--known-hosts <path>`, or `$F5OS_KNOWN_HOSTS`. Lab host bypass requires `--insecure`.
+  3. **Token Lifecycle & Session Protection**: `myf5 f5os` authenticates to RESTCONF and receives an `X-Auth-Token`. The internal `SecureRedirectPolicy` ensures this token is stripped if any redirect leaves the target host.
 
 ---
 

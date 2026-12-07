@@ -55,10 +55,11 @@ type TenantImage struct {
 	Size   string `json:"size,omitempty"`
 }
 
-// FailoverLogger receives diagnostic messages when failover between REST and SCP occurs.
+// FailoverLogger receives diagnostic messages when the transfer falls back
+// between REST and SCP. It never relates to HA device failover.
 type FailoverLogger func(format string, args ...any)
 
-// TransferOptions configures RESTCONF and SSH/SCP transfer failover options for F5OS appliances.
+// TransferOptions configures RESTCONF and SSH/SCP transfer fallback options for F5OS appliances.
 type TransferOptions struct {
 	Method                TransferMethod
 	Role                  string

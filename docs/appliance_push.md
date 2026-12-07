@@ -1,25 +1,26 @@
-# Appliance Transfer Guide: BIG-IP & BIG-IQ Dual Push, Pull, and Automatic Failover Engine
+# Appliance Transfer Guide: BIG-IP, BIG-IQ & F5OS Push, Pull, and Failover Engine
 
-The `myf5` appliance transfer engine enables direct, wire-speed bidirectional streaming of software images (`.iso`), engineering hotfixes, diagnostic QKViews (`.qkview`), and GeoDB packages between local systems and **F5 BIG-IP TMOS** (`myf5 bigip`) or **BIG-IQ Centralized Management** (`myf5 bigiq`) appliances.
+The `myf5` appliance transfer engine enables direct, wire-speed bidirectional streaming of software images (`.iso`, `.bundle`, `.qcow2.zip`), engineering hotfixes, diagnostic QKViews (`.qkview`, `.tgz`), and GeoDB packages between local systems and **F5 BIG-IP TMOS** (`myf5 bigip`), **BIG-IQ** (`myf5 bigiq`), or **F5OS** (`myf5 f5os`) appliances.
 
-By embedding both **iControl REST chunked transfer** and **verified native Go SCP over SSH** with an **automatic seamless failover engine**, `myf5` guarantees file transfers succeed even when one transport protocol is blocked, misconfigured, or restricted by firewall policies.
+By embedding both **iControl REST chunked transfer** and **verified native Go SCP over SSH** with an **automatic seamless failover engine** (and native F5OS RESTCONF + ConfD SSH support), `myf5` guarantees file transfers succeed even when one transport protocol is blocked, misconfigured, or restricted by firewall policies.
 
 ---
 
 ## Architectural Overview & Automatic Failover Engine
 
-`myf5` provides first-class parity across `myf5 bigip <ready|info|serial|qkview|push|pull|download>` (plus `geoip`) and `myf5 bigiq <ready|info|serial|qkview|push|pull|download>`, as well as unified top-level commands (`myf5 ready`, `myf5 info`, `myf5 serial`, `myf5 qkview`, `myf5 push`, `myf5 pull`, `myf5 geoip`) accepting `--target auto|bigip|bigiq` (`"BIG-IQ"`, `"big-iq"`, `"bigiq"`, `"BIG-IP"`, `"big-ip"`, `"bigip"`, or `"auto"`).
+`myf5` provides first-class parity across `myf5 bigip <ready|info|serial|qkview|push|pull|download>` (plus `geoip`), `myf5 bigiq <ready|info|serial|qkview|push|pull|download>`, and `myf5 f5os <ready|info|serial|qkview|push|pull|ls>`, as well as unified top-level commands (`myf5 ready`, `myf5 info`, `myf5 serial`, `myf5 qkview`, `myf5 push`, `myf5 pull`, `myf5 geoip`) accepting `--target auto|bigip|bigiq` (`"BIG-IQ"`, `"big-iq"`, `"bigiq"`, `"BIG-IP"`, `"big-ip"`, `"bigip"`, or `"auto"`).
 
 1. **Automatic Failover Mode** (Default: `--method auto`)
    - **Upload (`push`)**: Streams `512 KiB` (`DefaultUploadChunkSize`) `Content-Range` chunks to `/mgmt/shared/file-transfer/uploads/<filename>` (or `/mgmt/cm/autodeploy/software-image-uploads/<filename>` for `.iso` images on BIG-IQ), promotes via `/mgmt/tm/util/bash`, and automatically fails over (or routes directly when `--target bigiq` targets non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP when `webd` blocks `/mgmt/tm/util/bash` (`403 Forbidden`) or REST fails. Conversely, if an SSH key is explicitly provided (`-i`), SCP is attempted first with automatic REST fallback.
-   - **Download (`pull` / `download`)**: Validates that the remote path is an `.iso` or `.qkview` inside `/shared/images`, `/var/config/rest/downloads`, `/var/tmp`, or `/shared/tmp` (`ValidateApplianceDownloadPath`). Downloads via `1 MiB` HTTP `Range` chunks (or single-response `200 OK` on BIG-IQ `/mgmt/shared/file-transfer/downloads/`), and automatically falls back to verified `64 KiB` SCP if REST returns 404 or is unavailable.
+   - **Download (`pull` / `download`)**: Validates that the remote path is an `.iso` or `.qkview` and contains no path traversal elements (`ValidateApplianceDownloadPath`). F5 iControl REST serves files from `/shared/images/*.iso`, `/var/config/rest/downloads/*.{iso,qkview}`, and (BIG-IP only) `/var/tmp/qkviews/*.qkview`, streaming in `1 MiB` chunks using HTTP `Content-Range` (or single-response `200 OK` on BIG-IQ `/mgmt/shared/file-transfer/downloads/`), and automatically falls back to verified `64 KiB` SCP for other valid paths or when REST returns 404/is unavailable.
    - **Diagnostic QKView Generation & Downloads (`qkview`)**: On BIG-IP, calls `/mgmt/tm/util/qkview` (`-s0 -f /var/tmp/qkviews/<filename>`) or `/mgmt/cm/autodeploy/qkview` and downloads via REST with SCP fallback. On BIG-IQ, when REST `/mgmt/tm/util/qkview` or `/mgmt/tm/util/bash` is restricted, automatically routes directly to SSH/SCP (`/var/tmp` QKView generation and SCP retrieval).
 
 2. **iControl REST Chunked Transfer** (`--method icontrol`)
    - Operates over HTTPS (port 443 or custom management port).
    - **BIG-IP & BIG-IQ Authentication**: BIG-IP uses HTTP Basic Auth or token auth; BIG-IQ uses token authentication via `POST /mgmt/shared/authn/login` with `{"username":"...","password":"..."}` (omitting `loginProviderName` per BIG-IQ REST API schema, with automatic fallback if required), refreshes tokens within 5 minutes of expiry via `POST /mgmt/shared/authn/exchange`, and stops immediately after 1 failed login attempt (`loginFailedErr`) to prevent appliance account lockout.
    - **Upload**: Breaks payloads into `512 KiB` (`524,288` bytes, `DefaultUploadChunkSize`) chunks transferred sequentially to `/mgmt/shared/file-transfer/uploads/<filename>` (staging in `/var/config/rest/downloads/<filename>` and promoting via `/mgmt/tm/util/bash`) or `/mgmt/cm/autodeploy/software-image-uploads/<filename>` for `.iso` images on BIG-IQ.
-   - **Download**: Streams `.iso` and `.qkview` files in `1 MiB` HTTP `Range` chunks from `/mgmt/cm/autodeploy/software-image-downloads/`, `/mgmt/cm/autodeploy/qkview-downloads/`, or `/mgmt/shared/file-transfer/downloads/` (supporting single-response `200 OK` on BIG-IQ).
+   - **Download**: Streams `.iso` and `.qkview` files in `1 MiB` HTTP `Content-Range` chunks from `/mgmt/cm/autodeploy/software-image-downloads/`, `/mgmt/cm/autodeploy/qkview-downloads/`, or `/mgmt/shared/file-transfer/downloads/` (supporting single-response `200 OK` on BIG-IQ).
+   - Ideal when SSH access is restricted by firewall policies, or when working through HTTPS reverse proxies and cloud access environments (e.g., F5 Unified Demonstration Framework / UDF).
    - Ideal when SSH access is restricted by firewall policies, or when working through HTTPS reverse proxies and cloud access environments (e.g., F5 Unified Demonstration Framework / UDF).
 
 3. **Native Go SCP over SSH** (`--method scp`)
@@ -39,7 +40,7 @@ By embedding both **iControl REST chunked transfer** and **verified native Go SC
 | **External Dependencies** | Zero | Zero (Pure Go `net/http`) | Zero (Pure Go `golang.org/x/crypto/ssh`) |
 | **Network Path Compatibility** | All environments (Firewall resilient) | Web proxies, Cloud proxies, F5 UDF | Direct L3 / SSH bastions |
 | **Shell Access Requirement** | Any role / shell (Adaptive fallback) | User with API access (independent of login shell) | User with Advanced Shell (`bash`) access or targeting `/var/tmp` |
-| **Chunk / Buffer Size** | `512 KiB` upload / `1 MiB` download REST; `64 KiB` SCP | `512 KiB` upload (`Content-Range`) / `1 MiB` download (`Range`) | `64 KiB` streaming buffer |
+| **Chunk / Buffer Size** | `512 KiB` upload / `1 MiB` download REST; `64 KiB` SCP | `512 KiB` upload (`Content-Range`) / `1 MiB` download (`Content-Range`) | `64 KiB` streaming buffer |
 | **Upload Destination** | Direct write or `/shared/images` | `/var/config/rest/downloads` (promoted) or BIG-IQ `software-image-uploads` | Direct destination write via `scp -t` |
 | **Download Source** | Validated `.iso` / `.qkview` paths | Autodeploy / `file-transfer/downloads` | Validated `.iso` / `.qkview` paths via `scp -f` |
 | **Authentication Methods** | Password, Token, mTLS, SSH Key, SSH Agent | Basic Auth / BIG-IQ Token (`/mgmt/shared/authn/login`), mTLS | SSH Key, SSH Agent (`SSH_AUTH_SOCK`), Password, PAM |
@@ -117,7 +118,7 @@ Plaintext secrets are **never** accepted via command-line flags:
 - **Default Mode**: Checks `~/.ssh/known_hosts` if present and rejects any key mismatch or `@revoked` marker before credentials are sent, while allowing unknown ephemeral lab hosts if no entry matches.
 
 ### Appliance TLS & Custom Root CA Bundles
-- Appliance iControl REST clients default to `SkipTLSVerify: true` for self-signed management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is set, or mTLS (`--cert` / `--cert-key`, `BIGIP_CERT` / `BIGIP_KEY`, `BIGIQ_CERT` / `BIGIQ_KEY`) is used.
+- Appliance iControl REST clients default to `SkipTLSVerify: true` for self-signed management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is set (even when mTLS `--cert` / `--cert-key` is used). In contrast, F5OS (`myf5 f5os`) enforces strict TLS verification by default with `--tls-pin` / `--ca-cert` and explicit `--insecure` opt-in.
 - `MYF5_CA_BUNDLE` and `SSL_CERT_FILE` load a custom PEM root CA bundle (e.g., corporate TLS inspection CA or private lab CA) into `pkg/client.SecureTLSConfig` across macOS, Linux, and Windows.
 
 ### Credential Resolution Hierarchy
@@ -151,10 +152,15 @@ export BIGIP_USER="admin"
 export BIGIP_PASSWORD="YourSecureAppliancePassword"
 export BIGIP_KNOWN_HOSTS="$HOME/.ssh/known_hosts"
 
-# For BIG-IQ Centralized Management
+# For BIG-IQ appliances
 export BIGIQ_USER="admin"
 export BIGIQ_PASSWORD="YourSecureAppliancePassword"
 export BIGIQ_KNOWN_HOSTS="$HOME/.ssh/known_hosts"
+
+# For F5OS (rSeries & VELOS)
+export F5OS_USER="admin"
+export F5OS_PASSWORD="YourSecureAppliancePassword"
+export F5OS_KNOWN_HOSTS="$HOME/.ssh/known_hosts"
 ```
 
 ---
@@ -213,10 +219,10 @@ tmsh list sys software hotfix Hotfix-BIGIP-17.1.1.1.0.0.2-ENG.iso
 
 BIG-IP Application Security Manager (ASM / Advanced WAF), Advanced Firewall Manager (AFM), Access Policy Manager (APM), and DNS/GTM utilize IP geolocation databases supplied by **Digital Envoy** (NetAcuity Edge and Pulse variants, AskF5 K11176 / K78974041).
 
-Active databases reside on the BIG-IP appliance filesystem under `/shared/GeoIP/` (and `/shared/GeoIP/v2/`). **Note:** `myf5 geoip` (and `--apply-geoip`) is **BIG-IP only** and is rejected on BIG-IQ because BIG-IQ Centralized Management does not host TMM GeoIP tables.
+Active databases reside on the BIG-IP appliance filesystem under `/shared/GeoIP/` (and `/shared/GeoIP/v2/`). **Note:** `myf5 geoip` (and `--apply-geoip`) is **BIG-IP only** and is rejected on BIG-IQ and F5OS because neither hosts TMM GeoIP tables.
 
 #### Automated One-Step Push and Activation (Recommended)
-`myf5` stages the `.zip` archive to `/shared/tmp` (or `/var/tmp`), unpacks the internal `.rpm` files into `/shared/GeoIP` via `rpm2cpio | cpio -idmv` (and `geoip_update_data -f`), and executes `tmsh load sys geoip` across TMOS (per K11176):
+`myf5` stages the `.zip` archive to `/var/tmp`, unpacks the internal `.rpm` files via `unzip -q -o` (or `tar -xzf`), installs Digital Envoy RPMs with `/usr/local/bin/geoip_update_data -f`, reloads with `tmsh load sys geoip`, and verifies with `geoip_lookup 8.8.8.8` (per K11176):
 
 ```bash
 # Push and automatically apply GeoIP updates in a single command:
@@ -274,9 +280,9 @@ rm -rf /shared/tmp/geoip_update /var/tmp/ip-geolocation-default.zip
 
 ---
 
-### 4. BIG-IQ Centralized Management Operations & Repository Transfers
+### 4. BIG-IQ Operations & Repository Transfers
 
-BIG-IQ Centralized Management stores managed software images and hotfixes in its centralized software repository (`/shared/images`), allowing administrators to orchestrate upgrades across fleets of BIG-IP devices from a single console.
+BIG-IQ stores managed software images and hotfixes in its centralized software repository (`/shared/images`), allowing administrators to orchestrate upgrades across fleets of BIG-IP devices from a single console.
 
 - **Token Authentication & Lockout Protection**: Authenticates via `POST /mgmt/shared/authn/login` with `{"username":"...","password":"..."}` (omitting `loginProviderName` per BIG-IQ REST API schema, with automatic fallback if required), refreshes tokens within 5 minutes of expiry via `POST /mgmt/shared/authn/exchange`, and stops immediately after 1 failed login attempt (`loginFailedErr`) to prevent appliance account lockout.
 - **Readiness Probes**: `myf5 bigiq ready <host>` (or `myf5 ready <host>`) exits `0` when `READY` and `1` when `NOT READY` or on error; on BIG-IQ, when `/mgmt/tm/sys/ready` returns `403`/`404`, it probes `/mgmt/shared/echo`, `/mgmt/cm/system/machineid-resolver`, and `/mgmt/shared/failover-state`.
@@ -315,12 +321,12 @@ myf5 push 192.0.2.50 /var/tmp/BIGIP-17.1.1-0.0.6.iso \
 
 `myf5` supports bidirectional file transfer for `.iso` and `.qkview` artifacts using `myf5 bigip download`, `myf5 bigip pull`, `myf5 bigiq download`, `myf5 bigiq pull`, or the top-level `myf5 pull`:
 
-- **Strict Path Validation (`ValidateApplianceDownloadPath`)**: Validates that `<remote-path>` is an `.iso` or `.qkview` inside `/shared/images`, `/var/config/rest/downloads`, `/var/tmp`, or `/shared/tmp`.
-- **Chunked & Single-Response REST Streaming**: Downloads via `1 MiB` HTTP `Range` chunks (or single-response `200 OK` on BIG-IQ `/mgmt/shared/file-transfer/downloads/`).
+- **Strict Path Validation (`ValidateApplianceDownloadPath`)**: Validates that `<remote-path>` is an `.iso` or `.qkview` and contains no path traversal elements. F5 iControl REST serves files from `/shared/images/*.iso`, `/var/config/rest/downloads/*.{iso,qkview}`, and (BIG-IP only) `/var/tmp/qkviews/*.qkview`, streaming in `1 MiB` chunks using HTTP `Content-Range` (or single-response `200 OK` on BIG-IQ `/mgmt/shared/file-transfer/downloads/`), and automatically falls back to verified `64 KiB` SCP for other valid paths or when REST returns 404/is unavailable.
+- **Chunked & Single-Response REST Streaming**: Downloads via `1 MiB` HTTP `Content-Range` chunks (or single-response `200 OK` on BIG-IQ `/mgmt/shared/file-transfer/downloads/`).
 - **Verified SCP Fallback**: Automatically falls back to verified `64 KiB` SCP if REST returns 404 or is unavailable.
 
 ```bash
-# Download a software image from /shared/images/ (attempts 1 MiB REST Range chunks, auto-fails over to SCP)
+# Download a software image from /shared/images/ (attempts 1 MiB REST Content-Range chunks, auto-fails over to SCP)
 myf5 bigip download 10.1.1.4 /shared/images/BIGIP-17.1.1-0.0.6.iso -o ./BIGIP-17.1.1.iso
 
 # Download a diagnostic QKView via native SCP with known_hosts verification
@@ -354,6 +360,46 @@ myf5 qkview 10.1.1.4 --user admin
 1. **Remote Generation**: On BIG-IP, calls `/mgmt/tm/util/qkview` with arguments `-s0 -f /var/tmp/qkviews/<filename>` (or initiates an asynchronous task via `/mgmt/cm/autodeploy/qkview`) with live spinner reporting. On BIG-IQ, when REST `/mgmt/tm/util/qkview` or `/mgmt/tm/util/bash` is restricted, routes directly to SSH/SCP (`/var/tmp` QKView generation and SCP retrieval).
 2. **Resilient Download**: Attempts `1 MiB` chunked REST download from `/mgmt/cm/autodeploy/qkview-downloads/<filename>`, falling back automatically to verified `64 KiB` SCP.
 3. **Remote Cleanup**: Removes the temporary QKView file on the appliance after verified download unless `--keep-remote` is specified.
+
+---
+
+### 7. F5OS System Operations & Image Transfers (rSeries & VELOS)
+
+`myf5 f5os` provides dedicated management and file transfer capabilities for F5OS-A (rSeries appliances) and F5OS-C (VELOS System Controller and Chassis Partition):
+
+- **Subcommands**: `ready`, `info` (`sysinfo`/`system-info`), `serial` (`sn`/`serialnumber`), `qkview`, `push`/`upload`, `pull`/`download`/`fetch`, `ls`/`list`.
+- **Transfer Engine**:
+  - **RESTCONF Chunked API**: Operates over port `8888` (`/restconf/data`) with automatic fallback to port `443` (`/api/data` on F5OS 1.8.0+). Uploads use a 2-step process: initiating with SHA-512 digest via `start-upload`, followed by streaming `upload-image`. Downloads use `start-download` multipart streams.
+  - **Native ConfD SSH & SCP Fallback**: When RESTCONF is unavailable or explicitly selected via `--method scp`, `myf5 f5os` streams images directly via ConfD SSH / SCP (staging in uppercase `IMAGES` directory for uploads and retrieving from `diags/shared/qkview/<filename>` for QKViews).
+- **Supported Image & Diagnostic Formats**:
+  - OS Base Images: `.iso` (staged into `images/staging/`).
+  - Tenant / Partition Images: `.bundle` and `.qcow2.zip` (staged into `images/tenant/` or `images/`).
+  - QKView Archives: `.tgz` diagnostics.
+- **Strict Security Defaults**:
+  - RESTCONF connections enforce strict TLS verification by default. Supply `--tls-pin <sha256>`, `--ca-cert <path>`, or `MYF5_CA_BUNDLE` to validate self-signed certificates. `--insecure` is restricted to lab use.
+  - SSH/SCP connections enforce strict `known_hosts` verification by default (`--known-hosts <path>`, `F5OS_KNOWN_HOSTS`, `~/.ssh/known_hosts`).
+
+#### Examples:
+```bash
+# Verify F5OS appliance readiness
+myf5 f5os ready 192.0.2.100 --tls-pin 1234567890abcdef...
+
+# Inspect system info and serial number
+myf5 f5os info 192.0.2.100 --json
+myf5 f5os serial 192.0.2.100
+
+# Push an F5OS base ISO image
+myf5 f5os push 192.0.2.100 /var/tmp/F5OS-A-1.8.0.iso --dest images/staging/
+
+# Push a tenant image bundle
+myf5 f5os push 192.0.2.100 /var/tmp/BIGIP-17.1.1-tenant.bundle --dest images/tenant/
+
+# List remote images on F5OS
+myf5 f5os ls 192.0.2.100 --images --json
+
+# Generate and retrieve an F5OS QKView
+myf5 f5os qkview 192.0.2.100 -o /var/tmp/rseries.tgz
+```
 
 ---
 
@@ -413,7 +459,7 @@ F5 iControl REST handles file transfers via a multipart/chunked endpoint managed
   - `POST /mgmt/shared/file-transfer/uploads/<filename>` (BIG-IP & BIG-IQ general staging)
   - `POST /mgmt/cm/autodeploy/software-image-uploads/<filename>` (BIG-IQ `.iso` software repository uploads)
 - **Upload Chunk Size**: `524,288` bytes (`512 KiB`), defined as `DefaultUploadChunkSize`.
-- **Download Chunk Size**: `1,048,576` bytes (`1 MiB`) HTTP `Range` chunks (or single-response `200 OK` on BIG-IQ `/mgmt/shared/file-transfer/downloads/`).
+- **Download Chunk Size**: `1,048,576` bytes (`1 MiB`) HTTP `Content-Range` chunks (or single-response `200 OK` on BIG-IQ `/mgmt/shared/file-transfer/downloads/`).
 - **Headers**:
   ```http
   POST /mgmt/shared/file-transfer/uploads/BIGIP-17.1.1.iso HTTP/1.1

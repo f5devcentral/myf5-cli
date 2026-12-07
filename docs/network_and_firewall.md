@@ -21,13 +21,17 @@ Enterprise jump boxes, CI/CD runners, and edge orchestrators running `myf5` requ
 | `api.f5.com` | F5 Cloud Services Gateway | Cloud telemetry and license usage reporting |
 
 ### Appliance Management Firewall Ports (Internal Egress)
-When orchestrating file transfers, QKView generation, or health checks against internal BIG-IP and BIG-IQ appliances:
-- **TCP 443 (HTTPS)**: iControl REST API chunked transfers (`512 KiB` upload chunks to `/mgmt/shared/file-transfer/uploads/` or BIG-IQ `/mgmt/cm/autodeploy/software-image-uploads/`; `1 MiB` `Range` or single-response `200 OK` downloads), readiness probes, and bash promotion utility.
-- **TCP 22 (SSH)**: Verified native Go SCP streaming transfers (`64 KiB` chunks via `scp -t` / `scp -f`), pre-authentication `known_hosts` host-key verification, BIG-IQ QKView fallback, and remote CLI diagnostics.
+When orchestrating file transfers, QKView generation, or health checks against internal appliances:
+- **BIG-IP TMOS & BIG-IQ Systems**:
+  - **TCP 443 (HTTPS)**: iControl REST API chunked transfers (`512 KiB` upload chunks to `/mgmt/shared/file-transfer/uploads/` or BIG-IQ `/mgmt/cm/autodeploy/software-image-uploads/`; `1 MiB` `Content-Range` or single-response `200 OK` downloads), readiness probes, and bash promotion utility.
+  - **TCP 22 (SSH)**: Verified native Go SCP streaming transfers (`64 KiB` chunks via `scp -t` / `scp -f`), pre-authentication `known_hosts` host-key verification, BIG-IQ QKView fallback, and remote CLI diagnostics.
+- **F5OS Systems (rSeries & VELOS)**:
+  - **TCP 8888 / TCP 443 (HTTPS)**: F5OS RESTCONF API (`:8888/restconf/data` with auto-fallback to `:443/api/data` on F5OS 1.8.0+), 2-step SHA-512 `start-upload` / `upload-image`, `start-download` multipart downloads, and QKView generation.
+  - **TCP 22 (SSH)**: ConfD CLI sessions (`ssh -T`) and native SCP image/QKView transfers.
 
-You can verify reachability to all 8 audited F5 cloud endpoints using:
+You can verify reachability to all 8 audited F5 cloud endpoints (with binary payloads served over dynamic AWS CloudFront distributions) using:
 ```bash
-./bin/myf5 doctor
+myf5 doctor
 ```
 
 ---
@@ -44,6 +48,9 @@ Per F5 knowledge base articles **[K15202](https://my.f5.com/manage/s/article/K15
 | `api.software.downloads.f5.com` | `159.60.134.92` | MyF5 Software Downloads API catalog and metadata |
 | `*.cloudfront.net` | *Dynamic AWS CloudFront IPs* | Signed binary image delivery for `myf5 downloads get` / `myf5 downloads browse` |
 
+> [!NOTE]
+> `myf5 doctor` verifies reachability to the 8 core F5 identity, catalog, telemetry, and support API endpoints, while binary file streaming utilizes dynamic AWS CloudFront distributions (`*.cloudfront.net`).
+
 ### Firewall Policy Recommendations
 - **Prefer FQDN-Based Rules**: F5 recommends configuring outbound firewall policies by hostname (FQDN) rather than static IP addresses wherever supported, as cloud-hosted services and regional CDN mirrors (including Amazon CloudFront `*.cloudfront.net` distributions used for binary image delivery) may rotate underlying IP addresses.
 - **Static IP Allowlists**: In environments that strictly require destination IP allowlisting or static DNS entries, consult [K15202](https://my.f5.com/manage/s/article/K15202) and [K000163521](https://my.f5.com/manage/s/article/K000163521) to keep firewall rules aligned with current F5 Distributed Cloud ingress addresses.
@@ -54,18 +61,18 @@ Per F5 knowledge base articles **[K15202](https://my.f5.com/manage/s/article/K15
 
 ### Cloud & Appliance TLS Configuration
 - **Cloud APIs (`pkg/client.SecureTLSConfig`)**: Always enforce TLS 1.2–1.3 with post-quantum hybrid key exchange (`X25519MLKEM768`) and 256-bit AEAD cipher suites. Certificate verification is never disabled for cloud endpoints.
-- **Appliance iControl REST (`MYF5_STRICT_APPLIANCE_TLS`)**: Appliance iControl REST clients default to `SkipTLSVerify: true` to accommodate default self-signed BIG-IP / BIG-IQ management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is set, or mTLS (`--cert` / `--cert-key`, `BIGIP_CERT` / `BIGIP_KEY`, `BIGIQ_CERT` / `BIGIQ_KEY`) is configured.
-- **Custom PEM Root CA Bundles (`MYF5_CA_BUNDLE` & `SSL_CERT_FILE`)**: In environments using TLS-inspecting forward proxies or private enterprise PKI for BIG-IP / BIG-IQ appliances, set `MYF5_CA_BUNDLE` or `SSL_CERT_FILE` to load a custom PEM root CA bundle into `SecureTLSConfig` across macOS, Linux, and Windows:
+- **Appliance iControl REST (`MYF5_STRICT_APPLIANCE_TLS`)**: Appliance iControl REST clients default to `SkipTLSVerify: true` to accommodate default self-signed BIG-IP / BIG-IQ management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is set (even when mTLS `--cert` / `--cert-key` is configured). In contrast, F5OS (`myf5 f5os`) enforces strict TLS verification by default with `--tls-pin` / `--ca-cert` and explicit `--insecure` opt-in.
+- **Custom PEM Root CA Bundles (`MYF5_CA_BUNDLE` & `SSL_CERT_FILE`)**: In environments using TLS-inspecting forward proxies or private enterprise PKI for appliances, set `MYF5_CA_BUNDLE` or `SSL_CERT_FILE` to load a custom PEM root CA bundle into `SecureTLSConfig` across macOS, Linux, and Windows:
   ```bash
   export MYF5_CA_BUNDLE="/etc/ssl/certs/corp-ca-bundle.pem"
   export MYF5_STRICT_APPLIANCE_TLS=1
   ```
 
 ### SSH Host-Key Verification (`known_hosts`)
-- **CLI Flags**: `--known-hosts <path>` (on `info`, `serial`, `qkview`, `push`, `pull`, `geoip`, and `bigip`/`bigiq` subcommands) and `--push-known-hosts <path>` (on `downloads get --push` and `downloads browse --push`).
-- **Environment Variables**: `BIGIP_KNOWN_HOSTS`, `BIGIQ_KNOWN_HOSTS`, `MYF5_SSH_KNOWN_HOSTS`.
-- **Strict Host-Key Checking (`MYF5_STRICT_HOST_KEY_CHECKING=1` / `true` / `yes`)**: Enforces strict OpenSSH `known_hosts` verification before sending credentials—rejecting unknown, mismatched, and `@revoked` host keys.
-- **Default Mode (when strict mode is not set)**: Checks `~/.ssh/known_hosts` if present and rejects any key mismatch or `@revoked` marker before credentials are sent, while allowing unknown ephemeral lab hosts if no entry matches.
+- **CLI Flags**: `--known-hosts <path>` (on `info`, `serial`, `qkview`, `push`, `pull`, `geoip`, `bigip`, `bigiq`, and `f5os` subcommands) and `--push-known-hosts <path>` (on `downloads get --push`).
+- **Environment Variables**: `BIGIP_KNOWN_HOSTS`, `BIGIQ_KNOWN_HOSTS`, `F5OS_KNOWN_HOSTS`, `MYF5_SSH_KNOWN_HOSTS`.
+- **Strict Host-Key Checking (`MYF5_STRICT_HOST_KEY_CHECKING=1` / `true` / `yes` or F5OS default)**: Enforces strict OpenSSH `known_hosts` verification before sending credentials—rejecting unknown, mismatched, and `@revoked` host keys.
+- **Default Mode (BIG-IP / BIG-IQ)**: Checks `~/.ssh/known_hosts` if present and rejects any key mismatch or `@revoked` marker before credentials are sent, while allowing unknown ephemeral lab hosts if no entry matches.
 
 ---
 

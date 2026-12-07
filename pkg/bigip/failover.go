@@ -65,7 +65,9 @@ func (opts *TransferOptions) Zero() {
 	opts.SSHPassphrase = ""
 }
 
-// FailoverLogger is a callback invoked when a primary transfer method fails and failover occurs.
+// FailoverLogger is a callback invoked when a primary transfer method fails and
+// the alternate transfer method is tried. It relates only to REST/SCP transport
+// fallback and never to HA device failover.
 type FailoverLogger func(format string, args ...any)
 
 // PushFileWithFailover uploads a local file to a BIG-IP or BIG-IQ appliance.

@@ -18,9 +18,9 @@ Closes #<!-- Issue Number -->
 - [ ] Egress TLS 1.2+ configuration standards preserved.
 
 ## Code Quality & Testing Checklist
-- [ ] Code formatted with `gofmt -s -w .`.
-- [ ] Static analysis passes: `go vet ./...` (including IPv6 dial check).
-- [ ] Linter passes: `golangci-lint run`.
+- [ ] Code formatted with `gofmt -s -w .` (`gofmt -l .` prints nothing).
+- [ ] Static analysis passes: `go vet ./...`, `GOOS=windows go vet ./...`, and `GOOS=linux go vet ./...`.
+- [ ] Linter passes: `make lint` (`golangci-lint run`).
 - [ ] Unit tests pass with race detection: `go test -v -race ./...`.
-- [ ] Built and verified locally on host architecture.
+- [ ] Built and verified locally on host architecture (`make all` and `make lint`).
 - [ ] Cross-compilation verified for target platforms (`make cross-compile`).

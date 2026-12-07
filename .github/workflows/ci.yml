@@ -164,7 +164,7 @@ jobs:
           echo "$VERSION_OUT" | grep -F "ci-${{ github.sha }}"
 
           echo "=== (b) Verify --help exits 0 for all top-level commands ==="
-          COMMANDS=(downloads cases wizard ihealth bigip bigiq push pull geoip proxy doctor interactive version)
+          COMMANDS=(downloads cases wizard ihealth bigip bigiq f5os push pull geoip proxy doctor interactive version)
           for cmd in "${COMMANDS[@]}"; do
             "$BIN" "$cmd" --help </dev/null
           done

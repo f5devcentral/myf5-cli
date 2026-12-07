@@ -12,16 +12,20 @@ The MyF5 software catalog is structured hierarchically across five tiers:
 Product Family (e.g., BIG-IP, NGINX, BIG-IQ)
   └── Product Line (e.g., big-ip_v17.x, big-ip_v16.x)
         └── Product Version (e.g., 17.1.1, 16.1.4)
-              └── Container / Category (e.g., Virtual Edition, GeoLocationUpdates, Hotfix)
-                    └── Download File (e.g., BIGIP-17.1.1-0.0.6.ALL.qcow2.tar.gz)
+              └── Container / Category (e.g., Virtual Edition, GeoLocationUpdates, Hotfixes & Patches)
+                    └── Download File (e.g., BIGIP-17.1.1-0.0.6.ALL.qcow2.zip or BIGIP-17.1.1-0.0.6.iso)
 ```
 
 ### Container Categories
-`myf5` automatically tags and categorizes download containers based on artifact purpose:
-- **Base ISO / Virtual Edition (`VE`)**: Full appliance installation images (`.iso`, `.ova`, `.qcow2`, `.vhd`).
-- **GeoLocation Updates (`GEODB`)**: Digital Envoy NetAcuity GeoIP packages (Edge and Pulse variants, AskF5 K11176 / K78974041) for BIG-IP AFM, ASM/Advanced WAF, APM, and DNS.
-- **Hotfix (`HOTFIX`)**: Maintenance patches and security point releases.
-- **Supplemental (`SUPPLEMENTAL`)**: MIB files, signature packages, and utilities.
+`myf5` automatically resolves and categorizes download containers into logical high-level groupings via `Container.GetCategory()`:
+- **Base Software & ISO Releases**: Full appliance and host installation images (`.iso`, `.ova`).
+- **Virtual Edition (VE)**: Hypervisor and cloud virtual appliance disk images (`.qcow2.zip`, `.vhd.zip`, `.ova`).
+- **Hotfixes & Patches**: Maintenance point releases, security hotfixes, and engineering patches.
+- **Tools, Telemetry & Diagnostics**: GeoLocation update archives (Digital Envoy NetAcuity, AskF5 K11176 / K78974041), EPSEC packages, diagnostic utilities, and open-source scanners.
+- **Security Signatures & Attack Updates**: Threat intelligence, bot detection, protocol inspection, DPI, and ASM/Advanced WAF attack signatures.
+- **Public Cloud Images**: Pre-packaged cloud templates and images for AWS, Azure, and Google Cloud Platform.
+- **F5OS Tenant Images**: Bundled tenant and chassis partition images (`.bundle`, `.qcow2.zip`) for F5OS-A (rSeries) and F5OS-C (VELOS), deployable directly via `myf5 f5os push`.
+- **Historical Archives**: Deprecated or legacy archive packages.
 
 ---
 
@@ -98,7 +102,7 @@ MyF5 CDN ---> io.TeeReader ---> SHA-256 Checksum Verification
 | `--push-key <key>` | *Auto-detected* | SSH private key path for SCP authentication (encrypted keys supported via `SSH_AUTH_SOCK` `ssh-agent`). |
 | `--push-known-hosts <path>` | `~/.ssh/known_hosts` | OpenSSH `known_hosts` file for host-key verification before sending credentials (`BIGIP_KNOWN_HOSTS`, `BIGIQ_KNOWN_HOSTS`, `MYF5_SSH_KNOWN_HOSTS`). |
 | `--push-cert <path>` / `--push-cert-key <path>` | *Optional* | TLS client certificate and private key for mTLS (`BIGIP_CERT` / `BIGIP_KEY`, `BIGIQ_CERT` / `BIGIQ_KEY`). |
-| `--apply-geoip` | `false` | **BIG-IP only:** Stage `.zip` to `/shared/tmp`, unpack `.rpm` files into `/shared/GeoIP` via `rpm2cpio \| cpio -idmv`, and run `tmsh load sys geoip` (per K11176). Rejected on BIG-IQ. |
+| `--apply-geoip` | `false` | **BIG-IP only:** Stage `.zip` to `/var/tmp`, unpack via `unzip -q -o` / `tar -xzf`, install RPMs via `/usr/local/bin/geoip_update_data -f`, and reload `tmsh load sys geoip` (per K11176). Rejected on BIG-IQ and F5OS. |
 | `--keep-extracted` | `false` | Retain extracted GeoIP staging files on the BIG-IP appliance after installation. |
 
 ### Practical Examples
@@ -115,7 +119,7 @@ myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 \
 ```
 
 #### 2. Automated Download & One-Step GeoIP Activation on BIG-IP
-Stage and activate the GeoIP archive automatically on a BIG-IP appliance (rejected on BIG-IQ because BIG-IQ Centralized Management does not host TMM GeoIP tables):
+Stage and activate the GeoIP archive automatically on a BIG-IP appliance (rejected on BIG-IQ and F5OS because neither hosts TMM GeoIP tables):
 ```bash
 myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 \
     "GeoLocationUpdates" "ip-geolocation-default.zip" \
@@ -124,7 +128,7 @@ myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 \
     --apply-geoip \
     --push-known-hosts ~/.ssh/known_hosts
 ```
-*Under the hood on BIG-IP*: Stages the `.zip` archive to `/shared/tmp`, unpacks the `.rpm` files into `/shared/GeoIP` via `rpm2cpio | cpio -idmv` (and `geoip_update_data -f`), and executes `tmsh load sys geoip` (per K11176; see [Appliance Push Guide](appliance_push.md)).
+*Under the hood on BIG-IP*: Stages the `.zip` archive to `/var/tmp`, unpacks with `unzip -q -o` (or `tar -xzf`), installs Digital Envoy RPMs with `/usr/local/bin/geoip_update_data -f`, reloads with `tmsh load sys geoip`, and verifies with `geoip_lookup 8.8.8.8` (per K11176; see [Appliance Push Guide](appliance_push.md)).
 
 #### 3. Download Engineering Hotfix and Push to BIG-IQ Software Repository
 ```bash

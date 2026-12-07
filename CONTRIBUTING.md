@@ -20,6 +20,7 @@ By submitting a contribution to this repository, you agree that your contributio
 git clone https://github.com/f5devcentral/myf5-cli.git
 cd myf5-cli
 make all
+make lint
 ```
 
 ---
@@ -79,7 +80,7 @@ ci(actions): add windows-latest to CI matrix
 
 ### Pull Request Checklist
 1. Create a feature branch from `main`.
-2. Ensure `make all` passes locally (format, vet, lint, test, build).
+2. Ensure `make all` and `make lint` pass locally (format, vet, lint, test, build).
 3. Open a Pull Request against `f5devcentral/myf5-cli:main`.
 4. Ensure all CI workflow checks pass.
 5. Obtain approval from repository code owners (`@grobf5`).
