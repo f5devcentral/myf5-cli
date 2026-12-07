@@ -13,7 +13,7 @@ A high-performance, memory-safe, zero-dependency Go CLI and client library for *
 
 - **Memory-Safe & Statically Compiled**: Compiles to a single static binary with zero external runtime dependencies (`CGO_ENABLED=0`).
 - **Wire-Speed Multi-GB Streaming**: Streams 2.5 GB – 10+ GB BIG-IP ISOs, OVAs, and qcow2 images directly to disk using `io.TeeReader` with simultaneous SHA-256 verification and minimal RAM footprint (< 10 MB).
-- **Direct Appliance Push & Pull Engine**: First-class parity across **BIG-IP TMOS** (`myf5 bigip`), **BIG-IQ** (`myf5 bigiq`), and **F5OS** (`myf5 f5os`), plus unified top-level commands (`ready`, `info`, `serial`, `qkview`, `push`, `pull`, `geoip`) with `--target auto|bigip|bigiq` and **automatic seamless failover** between **iControl REST chunked transfer** (`512 KiB` upload / `1 MiB` download chunks using `Content-Range` over HTTPS) and **verified native Go SCP streaming** (`64 KiB` chunks over SSH).
+- **Direct Appliance Push & Pull Engine**: First-class parity across **BIG-IP TMOS** (`myf5 bigip`), **BIG-IQ** (`myf5 bigiq`), and **F5OS** (`myf5 f5os`), plus unified top-level commands (`ready`, `info`, `serial`, `qkview`, `push`, `pull`, `geoip`) with `--target auto|bigip|bigiq` and **automatic seamless transport fallback** between **iControl REST chunked transfer** (`512 KiB` upload / `1 MiB` download chunks using `Content-Range` over HTTPS) and **verified native Go SCP streaming** (`64 KiB` chunks over SSH).
 - **End-to-End Download & Deploy**: Downloads an image from MyF5 (delivered via signed AWS CloudFront `*.cloudfront.net` CDN URLs), cryptographically verifies its SHA-256 checksum, and immediately pushes it to target appliances in a single atomic pipeline (`myf5 downloads get ... --push <host>`).
 - **Automated GeoIP Deployment Engine (BIG-IP Only)**: Downloads, stages to `/var/tmp`, unpacks via `unzip -q -o` (or `tar -xzf`), installs Digital Envoy RPMs with `/usr/local/bin/geoip_update_data -f`, reloads via `tmsh load sys geoip`, and verifies with `geoip_lookup 8.8.8.8` (per AskF5 [K11176](https://my.f5.com/manage/s/article/K11176) / [K78974041](https://my.f5.com/manage/s/article/K78974041)) in a single atomic pipeline (`myf5 geoip` or `myf5 downloads get ... --apply-geoip`). Automatically rejected on BIG-IQ and F5OS.
 - **Outbound Corporate & Lab Proxy Support**: Universal support for HTTP, HTTPS, SOCKS5, and SOCKS5h proxies via `--proxy` or standard environment variables (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`). Includes proxy configuration command `myf5 proxy` and connectivity probe `myf5 doctor`.
@@ -45,14 +45,14 @@ myf5-cli/
 │   ├── downloads/              # Downloads API catalog client and streaming downloader
 │   ├── cases/                  # MyF5 Support Case API client & metadata schema
 │   ├── ihealth/                # F5 iHealth QKView multipart upload and status client
-│   ├── bigip/                  # BIG-IP & BIG-IQ client (iControl REST chunking, bash promotion, native SCP, failover)
+│   ├── bigip/                  # BIG-IP & BIG-IQ client (iControl REST chunking, bash promotion, native SCP, HA peer detection)
 │   │   ├── client.go           # Appliance HTTP client, readiness, QKView automation, REST download
 │   │   ├── info.go             # TMOS system, platform, and chassis serial inspection
 │   │   ├── upload.go           # iControl REST chunked file transfer & bash promotion
 │   │   ├── scp.go              # Native Go SCP streaming (upload & download) over SSH
 │   │   ├── geoip.go            # TMOS GeoIP extraction, RPM installation, and reload engine
 │   │   ├── lifecycle.go        # TMOS software (K5903) and hardware (K4309 / K13144) lifecycle evaluation
-│   │   └── failover.go         # Dual-protocol automatic failover engine
+│   │   └── failover.go         # Dual-protocol REST/SCP transport fallback engine
 │   ├── logger/                 # Structured audit & debug logging with automatic secret scrubbing
 │   └── progress/               # Terminal progress bar and spinner rendering
 ├── scripts/
@@ -161,10 +161,21 @@ export MYF5_CA_BUNDLE="/path/to/custom-ca-bundle.pem"
 > **Machine-Readable JSON Output (`--json`):** Structured JSON output is supported across `cases` (`list`, `get`, `comment`, `metadata`), `ihealth` (`list`, `upload`), `info` (`myf5 info`, `myf5 bigip info`, `myf5 bigiq info`), `serial` (`myf5 serial`, `myf5 bigip serial`, `myf5 bigiq serial`), `push` (`myf5 push`, `myf5 bigip push`, `myf5 bigiq push`), and `geoip` (`myf5 geoip`, `myf5 bigip geoip`).
 
 ### 1. Diagnostic Doctor
-Verify API credentials, DNS resolution, and TCP port 443 egress to all 8 F5 Cloud endpoints:
+Runs a full end-to-end audit in five stages: credential presence and file permissions, proxy configuration, DNS + TCP 443 egress to all 8 F5 Cloud endpoints, **OAuth2 token acquisition**, and **authenticated read-only probes of the live API endpoints**.
+
 ```bash
 ./bin/myf5 doctor
 ```
+
+Stages 4 and 5 are what separate a credential problem from a gateway routing problem — reachability alone only proves a host accepted a TCP connection, not that it will honour a token or route a request path. A `401`/`403` means the token was rejected; a `404` means the token was fine and the gateway had no route, and `doctor` says so rather than sending you to re-enter credentials.
+
+Gateway errors are explained rather than dumped as raw JSON. To see every diagnosis `doctor` can report, with its exact message and remediation, without making any network calls:
+
+```bash
+./bin/myf5 doctor --explain
+```
+
+All probes are read-only `GET`s or token requests, and bearer tokens and API usage keys are never printed.
 
 ### 2. MyF5 Software Downloads & Catalog
 ```bash
@@ -257,8 +268,10 @@ Verify API credentials, DNS resolution, and TCP port 443 egress to all 8 F5 Clou
 ./bin/myf5 ihealth upload /path/to/appliance.qkview "01234567" "Initial triage bundle" --json
 ```
 
-### 5. BIG-IP Appliance Management & Image Transfer (Auto Failover)
-Works with local management IPs, lab appliances, or cloud/UDF external access proxies with automatic failover between iControl REST (`512 KiB` upload / `1 MiB` download chunks) and verified `64 KiB` SCP.
+### 5. BIG-IP Appliance Management & Image Transfer (Auto HA Peer Detection)
+Works with local management IPs, lab appliances, or cloud/UDF external access proxies with automatic transport fallback between iControl REST (`512 KiB` upload / `1 MiB` download chunks) and verified `64 KiB` SCP.
+
+> **Auto HA Peer Detection.** `qkview` and `push` can operate on every member of a BIG-IP device group. Detection reads `/mgmt/tm/cm/device` and is **strictly read-only**: `myf5` never triggers a failover and never changes any device's active/standby role. Peer management addresses are reported by the appliance and are validated before use, so a misconfigured or compromised appliance cannot redirect a transfer. Fan-out is opt-in via `--ha-peers`, because including a peer means using your credentials against a host you did not name.
 
 ```bash
 # Check TMOS readiness (exits 0 when READY, 1 when NOT READY or on error)
@@ -277,7 +290,13 @@ Works with local management IPs, lab appliances, or cloud/UDF external access pr
 # Trigger full, non-truncating QKView generation (-s0) with resilient download
 ./bin/myf5 bigip qkview 10.1.1.4 --user admin --known-hosts ~/.ssh/known_hosts
 
-# Push software ISO to BIG-IP /shared/images with automatic failover (default)
+# Collect one QKView per HA group member (support usually needs both nodes)
+./bin/myf5 bigip qkview 10.1.1.4 --user admin --ha-peers
+
+# Stage the same image on every HA group member (no upgrade, no failover)
+./bin/myf5 bigip push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --ha-peers
+
+# Push software ISO to BIG-IP /shared/images with automatic transport fallback (default)
 ./bin/myf5 bigip push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --dest /shared/images --json
 
 # Push engineering hotfix via native Go SCP over SSH with known_hosts verification
@@ -313,7 +332,7 @@ First-class parity with `myf5 bigip` across `ready`, `info`, `serial`, `qkview`,
 # Generate and retrieve diagnostic QKView from BIG-IQ
 ./bin/myf5 bigiq qkview 192.0.2.50 --user admin --known-hosts ~/.ssh/known_hosts
 
-# Push software ISO to BIG-IQ central repository (auto failover)
+# Push software ISO to BIG-IQ central repository (automatic transport fallback)
 ./bin/myf5 bigiq push 192.0.2.50 /var/tmp/BIGIP-17.1.1.iso --dest /shared/images --json
 
 # Pull/download software ISO or QKView from BIG-IQ repository
@@ -357,7 +376,7 @@ Top-level appliance commands automatically detect or accept `--target auto|bigip
 ./bin/myf5 serial 10.1.1.4 --json
 ./bin/myf5 qkview 10.1.1.4
 
-# Push file to any appliance with target selection and auto failover
+# Push file to any appliance with target selection and automatic transport fallback
 ./bin/myf5 push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --target bigip --dest /shared/images --known-hosts ~/.ssh/known_hosts
 
 # Pull .iso or .qkview from /shared/images, /var/config/rest/downloads, /var/tmp, or /shared/tmp
@@ -481,12 +500,13 @@ Have a feature request, encountered unexpected behavior, or want to submit an en
 
 | Guide | Description |
 | :--- | :--- |
-| **[Interactive Visual Architecture (`docs/how-it-works.html`)](docs/how-it-works.html)** | Interactive visual guide covering OAuth2/CIAM, CloudFront streaming, BIG-IP/BIG-IQ failover, and Zero-Secret enforcement. |
+| **[Interactive Visual Architecture (`docs/how-it-works.html`)](docs/how-it-works.html)** | Interactive visual guide covering OAuth2/CIAM, CloudFront streaming, BIG-IP/BIG-IQ transport fallback, and Zero-Secret enforcement. |
 | **[CLI Reference Manual](docs/cli.md)** | Full reference for all commands, subcommands, arguments, and exit codes. |
 | **[Appliance Push & Deployment Guide](docs/appliance_push.md)** | Direct streaming of ISOs, hotfixes, and GeoDB updates to BIG-IP, BIG-IQ, and F5OS via REST and SCP. |
 | **[MyF5 Downloads & GeoDB Guide](docs/downloads.md)** | Catalog hierarchy, automated GeoDB updates, and end-to-end download & push workflows. |
 | **[Zero-Secret Security Architecture](docs/credentials.md)** | Process isolation, credentials file permissions, SSH keys, and environment setup. |
 | **[Network, DNS & Firewall Architecture](docs/network_and_firewall.md)** | Egress firewall requirements (TCP 443), proxy routing, and F5 cloud service endpoints. |
+| **[Session Handoff Notes](HANDOFF.md)** | Current repository state for contributors picking up work: recent changes, known-red tests, test-harness pitfalls, and open investigations. |
 
 ### Reference F5 Knowledge Base Articles
 

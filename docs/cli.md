@@ -279,17 +279,27 @@ myf5 bigip serial 10.1.1.4 --json
 myf5 bigip serial /path/to/diagnostic.qkview
 ```
 
-#### `qkview <host> [--dest <path>] [--keep-remote] [--method auto|icontrol|scp] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>]`
+#### `qkview <host> [--ha-peers] [--dest <path>] [--keep-remote] [--method auto|icontrol|scp] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>]`
 Generates a complete, non-truncating (`-s0`) diagnostic QKView archive on the BIG-IP appliance via `/mgmt/tm/util/qkview` or `/mgmt/cm/autodeploy/qkview` with live spinner status updates, then downloads it directly to local disk (falling back to verified native Go SCP if autodeploy download is unavailable) and cleans up the remote temporary file unless `--keep-remote` is specified.
+
+With `--ha-peers`, a QKView is collected from **every member** of the device group, which is what F5 Support generally needs for an HA pair: one bundle per node, captured together. Per-device filenames are forced when fanning out, so a shared `--dest` filename cannot have one node overwrite another's bundle.
 ```bash
 myf5 bigip qkview 10.1.1.4 --user admin --known-hosts ~/.ssh/known_hosts
+
+# Collect one QKView per HA group member
+myf5 bigip qkview 10.1.1.4 --user admin --ha-peers
 ```
 
-#### `push <host> <file> [--method auto|icontrol|scp] [--dest <path>] [--apply-geoip] [--keep-extracted] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--cert <cert>] [--cert-key <key>] [--json]`
-Pushes a local software image, engineering hotfix, or GeoDB archive to the BIG-IP appliance with automatic seamless failover between iControl REST (`512 KiB` `DefaultUploadChunkSize` `Content-Range` chunks to `/mgmt/shared/file-transfer/uploads/<filename>` followed by `/mgmt/tm/util/bash` promotion) and verified `64 KiB` SCP.
+#### `push <host> <file> [--ha-peers] [--method auto|icontrol|scp] [--dest <path>] [--apply-geoip] [--keep-extracted] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--cert <cert>] [--cert-key <key>] [--json]`
+Pushes a local software image, engineering hotfix, or GeoDB archive to the BIG-IP appliance with automatic seamless fallback between iControl REST (`512 KiB` `DefaultUploadChunkSize` `Content-Range` chunks to `/mgmt/shared/file-transfer/uploads/<filename>` followed by `/mgmt/tm/util/bash` promotion) and verified `64 KiB` SCP.
+
+With `--ha-peers`, the image is staged on **every member** of the device group so both nodes hold it before any operator-run upgrade. No upgrade and no failover is performed.
 ```bash
-# Push ISO to /shared/images with automatic failover (default)
+# Push ISO to /shared/images with automatic transport fallback (default)
 myf5 bigip push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --dest /shared/images --json
+
+# Stage the same image on every HA group member
+myf5 bigip push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --ha-peers
 
 # Push hotfix explicitly via native Go SCP with known_hosts verification
 myf5 bigip push 10.1.1.4 /var/tmp/Hotfix-BIGIP-17.1.1.1.0.0.2-ENG.iso --method scp -i ~/.ssh/f5_key --known-hosts ~/.ssh/known_hosts
@@ -317,7 +327,7 @@ myf5 bigip pull 10.1.1.4 /var/tmp/qkviews/diagnostic.qkview -o ./diagnostic.qkvi
 ### Options
 - `-u, --user <username>`: Administrative user (default: `$BIGIP_USER` or `"admin"` for REST, `"root"`/`"admin"` for SCP). Note: on TMOS, accounts restricted to `tmsh` shell can only SCP to whitelisted paths (`/var/tmp`); direct SCP to `/shared/images` requires Advanced Shell (`bash`) access or `root`.
 - `-p, --port <port>`: HTTPS port for iControl (default: 443) or SSH port for SCP (default: 22).
-- `-m, --method <auto|icontrol|scp>`: Transfer protocol with automatic failover (default: `auto`).
+- `-m, --method <auto|icontrol|scp>`: Transfer protocol with automatic transport fallback (default: `auto`).
 - `-d, --dest <path>`: Destination directory on appliance for uploads (e.g., `/shared/images` or `/var/tmp`).
 - `-o, --output <path>`: Local destination path for downloads (default: OS-aware download directory, e.g. `~/Downloads/<filename>` on Unix or `%USERPROFILE%\Downloads\<filename>` on Windows).
 - `-i, --identity <path>`: Private key path for SSH authentication during SCP transfers (encrypted keys are supported via `SSH_AUTH_SOCK`).
@@ -363,9 +373,9 @@ myf5 bigiq qkview 192.0.2.50 --user admin --known-hosts ~/.ssh/known_hosts
 ```
 
 #### `push <host> <file> [--method auto|icontrol|scp] [--dest <path>] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--json]`
-Uploads software images, hotfixes, or files to BIG-IQ with automatic failover. Streams `512 KiB` `Content-Range` chunks to `/mgmt/cm/autodeploy/software-image-uploads/<filename>` (for `.iso` images) or `/mgmt/shared/file-transfer/uploads/<filename>`, and automatically fails over (or routes directly when targeting non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP when `webd` blocks `/mgmt/tm/util/bash` (`403 Forbidden`).
+Uploads software images, hotfixes, or files to BIG-IQ with automatic transport fallback. Streams `512 KiB` `Content-Range` chunks to `/mgmt/cm/autodeploy/software-image-uploads/<filename>` (for `.iso` images) or `/mgmt/shared/file-transfer/uploads/<filename>`, and automatically falls back (or routes directly when targeting non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP when `webd` blocks `/mgmt/tm/util/bash` (`403 Forbidden`).
 ```bash
-# Push to BIG-IQ central image repository via auto failover
+# Push to BIG-IQ central image repository via automatic transport fallback
 myf5 bigiq push 192.0.2.50 /var/tmp/BIGIP-17.1.1.iso --dest /shared/images --json
 
 # Push via native SCP with identity key and known_hosts verification
@@ -382,7 +392,7 @@ myf5 bigiq pull 192.0.2.50 /var/tmp/qkviews/bigiq.qkview -o ./bigiq.qkview --kno
 ### Options
 - `-u, --user <username>`: Administrative user (default: `$BIGIQ_USER`, `$BIGIP_USER`, or `"admin"`).
 - `-p, --port <port>`: Management HTTPS / SSH port.
-- `-m, --method <auto|icontrol|scp>`: Transfer protocol with automatic failover (default: `auto`).
+- `-m, --method <auto|icontrol|scp>`: Transfer protocol with automatic transport fallback (default: `auto`).
 
 ---
 
@@ -420,7 +430,7 @@ myf5 f5os qkview 192.0.2.100 -o /var/tmp/rseries_diag.tgz
 ```
 
 #### `push <host> <file> [--dest <path>] [--method auto|rest|scp] [--json]` / `upload`
-Uploads `.iso` base images (to `images/staging/`), tenant `.bundle` or `.qcow2.zip` images (to `images/tenant/` or `images/`), using 2-step SHA-512 `start-upload` + `upload-image`, or legacy SCP failover (uppercase `IMAGES`).
+Uploads `.iso` base images (to `images/staging/`), tenant `.bundle` or `.qcow2.zip` images (to `images/tenant/` or `images/`), using 2-step SHA-512 `start-upload` + `upload-image`, or legacy SCP fallback (uppercase `IMAGES`).
 ```bash
 myf5 f5os push 192.0.2.100 /var/tmp/F5OS-A-1.8.0.iso --dest images/staging/
 ```
@@ -448,9 +458,9 @@ myf5 f5os ls 192.0.2.100 --images --json
 
 ## 6. `myf5 push`
 
-Unified command to push software downloads, hotfixes, or packages to any BIG-IP or BIG-IQ instance with automatic failover.
+Unified command to push software downloads, hotfixes, or packages to any BIG-IP or BIG-IQ instance with automatic transport fallback.
 - `--target auto|bigip|bigiq` accepts `"BIG-IQ"`, `"big-iq"`, `"bigiq"`, `"BIG-IP"`, `"big-ip"`, `"bigip"`, or `"auto"` (default: `auto`).
-- Streams `512 KiB` (`DefaultUploadChunkSize`) `Content-Range` chunks to `/mgmt/shared/file-transfer/uploads/<filename>` (or `/mgmt/cm/autodeploy/software-image-uploads/<filename>` for `.iso` images on BIG-IQ), promotes via `/mgmt/tm/util/bash`, and automatically fails over (or routes directly when `--target bigiq` targets non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP when `webd` blocks `/mgmt/tm/util/bash` (`403 Forbidden`).
+- Streams `512 KiB` (`DefaultUploadChunkSize`) `Content-Range` chunks to `/mgmt/shared/file-transfer/uploads/<filename>` (or `/mgmt/cm/autodeploy/software-image-uploads/<filename>` for `.iso` images on BIG-IQ), promotes via `/mgmt/tm/util/bash`, and automatically falls back (or routes directly when `--target bigiq` targets non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP when `webd` blocks `/mgmt/tm/util/bash` (`403 Forbidden`).
 
 ### Syntax
 ```bash
@@ -459,7 +469,7 @@ myf5 push <host> <file> [--method auto|icontrol|scp] [--dest <path>] [--target a
 
 ### Examples
 ```bash
-# Push software image to BIG-IP with automatic failover
+# Push software image to BIG-IP with automatic transport fallback
 myf5 push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --target bigip --dest /shared/images --json
 
 # Push software image to BIG-IQ repository via SCP with known_hosts verification
@@ -473,7 +483,7 @@ myf5 push 10.1.1.4 /var/tmp/ip-geolocation-default.zip --dest /var/tmp -i ~/.ssh
 
 ## 7. `myf5 pull`
 
-Unified command to download `.iso` software images or `.qkview` diagnostic archives from any BIG-IP or BIG-IQ appliance with automatic failover.
+Unified command to download `.iso` software images or `.qkview` diagnostic archives from any BIG-IP or BIG-IQ appliance with automatic transport fallback.
 - Validates that `<remote-file>` is an `.iso` or `.qkview` and contains no path traversal elements (`ValidateApplianceDownloadPath`). F5 iControl REST serves files from `/shared/images/*.iso`, `/var/config/rest/downloads/*.{iso,qkview}`, and (BIG-IP only) `/var/tmp/qkviews/*.qkview`, streaming in `1 MiB` chunks using HTTP `Content-Range` (or single-response `200 OK` on BIG-IQ `/mgmt/shared/file-transfer/downloads/`), and automatically falls back to verified `64 KiB` SCP for other valid paths or when REST returns 404/is unavailable.
 - Downloads via `1 MiB` HTTP `Content-Range` chunks (or single-response `200 OK` on BIG-IQ `/mgmt/shared/file-transfer/downloads/`), and automatically falls back to verified `64 KiB` SCP.
 - `--target auto|bigip|bigiq` accepts `"BIG-IQ"`, `"big-iq"`, `"bigiq"`, `"BIG-IP"`, `"big-ip"`, `"bigip"`, or `"auto"` (default: `auto`).
@@ -504,13 +514,25 @@ Pre-flight diagnostic audit and guided credential configuration utility.
 ```bash
 myf5 doctor [--proxy <url>] [--no-prompt]
 myf5 doctor --configure [--profile <name>]
+myf5 doctor --explain
 ```
 
 ### Diagnostic Audit
 Audits:
-1. `~/.f5api_credentials` or environment credentials (redacted output).
+1. `~/.f5api_credentials` or environment credentials (redacted output), including file permissions.
 2. Active outbound proxy and `NO_PROXY` configuration.
 3. Outbound TCP 443 connectivity to Auth0, Okta, Downloads API, Support Case API, iHealth (`ihealth-api` & `ihealth2-api`), Callhome, and Cloud Gateway.
+4. **OAuth2 token acquisition** — a real client-credentials exchange for MyF5 and, separately, for iHealth. iHealth uses its own audience (K000130498), so a working MyF5 pair proves nothing about it and it is probed independently.
+5. **Authenticated API endpoint probes** — one read-only `GET` per API surface, against the same paths the real clients use: the downloads catalog, support cases, and the iHealth QKView API.
+
+Stages 4 and 5 distinguish an authentication failure from a routing failure. A `401`/`403` means the token was rejected; a `404` means the token was accepted and the gateway had no route for the path, which `doctor` reports as a routing problem rather than directing you to re-enter credentials. When the downloads primary host fails, the legacy fallback host is probed explicitly so you can see which host actually served the request.
+
+Error payloads are translated into plain language rather than printed raw. An API gateway fault such as `{"fault":{"faultstring":"Unable to identify proxy for host: ..."}}` is reported as *"the API gateway has no route registered for this host and path, so the request never reached the service"*. Apigee envelopes, `{"message": ...}`, OAuth `error_description`, rate-limit arrays, and HTML error pages are all handled; unrecognised bodies are collapsed and truncated.
+
+**Security:** every probe is a read-only `GET` or a token request, so running `doctor` cannot change server-side state. Response bodies are scrubbed of the bearer token before display, and the `k` usage key never appears in printed output.
+
+### Diagnostic Reference (`--explain`)
+Prints every scenario `doctor` can report, with its exact message and remediation, **making no network calls**. Use it to see what a given failure will look like before you hit it. It renders through the same classifier the live probes use, so the reference cannot drift from real behaviour.
 
 ### Interactive Credential Setup (`--configure`)
 When credentials are missing or when invoked directly via `--configure` (aliases: `--init`, `--setup`, `init`, `configure`, `setup`), `myf5 doctor` interactively prompts for MyF5 (`client_id`, `client_secret`) and optional iHealth (`ihealth_client_id`, `ihealth_client_secret`) credentials, saving them directly to `~/.f5api_credentials` (`%USERPROFILE%\.f5api_credentials` on Windows).

@@ -1,17 +1,17 @@
-# Appliance Transfer Guide: BIG-IP, BIG-IQ & F5OS Push, Pull, and Failover Engine
+# Appliance Transfer Guide: BIG-IP, BIG-IQ & F5OS Push, Pull, and Transport Fallback
 
 The `myf5` appliance transfer engine enables direct, wire-speed bidirectional streaming of software images (`.iso`, `.bundle`, `.qcow2.zip`), engineering hotfixes, diagnostic QKViews (`.qkview`, `.tgz`), and GeoDB packages between local systems and **F5 BIG-IP TMOS** (`myf5 bigip`), **BIG-IQ** (`myf5 bigiq`), or **F5OS** (`myf5 f5os`) appliances.
 
-By embedding both **iControl REST chunked transfer** and **verified native Go SCP over SSH** with an **automatic seamless failover engine** (and native F5OS RESTCONF + ConfD SSH support), `myf5` guarantees file transfers succeed even when one transport protocol is blocked, misconfigured, or restricted by firewall policies.
+By embedding both **iControl REST chunked transfer** and **verified native Go SCP over SSH** with an **automatic seamless transport fallback engine** (and native F5OS RESTCONF + ConfD SSH support), `myf5` guarantees file transfers succeed even when one transport protocol is blocked, misconfigured, or restricted by firewall policies.
 
 ---
 
-## Architectural Overview & Automatic Failover Engine
+## Architectural Overview & Automatic Transport Fallback
 
 `myf5` provides first-class parity across `myf5 bigip <ready|info|serial|qkview|push|pull|download>` (plus `geoip`), `myf5 bigiq <ready|info|serial|qkview|push|pull|download>`, and `myf5 f5os <ready|info|serial|qkview|push|pull|ls>`, as well as unified top-level commands (`myf5 ready`, `myf5 info`, `myf5 serial`, `myf5 qkview`, `myf5 push`, `myf5 pull`, `myf5 geoip`) accepting `--target auto|bigip|bigiq` (`"BIG-IQ"`, `"big-iq"`, `"bigiq"`, `"BIG-IP"`, `"big-ip"`, `"bigip"`, or `"auto"`).
 
-1. **Automatic Failover Mode** (Default: `--method auto`)
-   - **Upload (`push`)**: Streams `512 KiB` (`DefaultUploadChunkSize`) `Content-Range` chunks to `/mgmt/shared/file-transfer/uploads/<filename>` (or `/mgmt/cm/autodeploy/software-image-uploads/<filename>` for `.iso` images on BIG-IQ), promotes via `/mgmt/tm/util/bash`, and automatically fails over (or routes directly when `--target bigiq` targets non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP when `webd` blocks `/mgmt/tm/util/bash` (`403 Forbidden`) or REST fails. Conversely, if an SSH key is explicitly provided (`-i`), SCP is attempted first with automatic REST fallback.
+1. **Automatic Transport Fallback Mode** (Default: `--method auto`)
+   - **Upload (`push`)**: Streams `512 KiB` (`DefaultUploadChunkSize`) `Content-Range` chunks to `/mgmt/shared/file-transfer/uploads/<filename>` (or `/mgmt/cm/autodeploy/software-image-uploads/<filename>` for `.iso` images on BIG-IQ), promotes via `/mgmt/tm/util/bash`, and automatically falls back (or routes directly when `--target bigiq` targets non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP when `webd` blocks `/mgmt/tm/util/bash` (`403 Forbidden`) or REST fails. Conversely, if an SSH key is explicitly provided (`-i`), SCP is attempted first with automatic REST fallback.
    - **Download (`pull` / `download`)**: Validates that the remote path is an `.iso` or `.qkview` and contains no path traversal elements (`ValidateApplianceDownloadPath`). F5 iControl REST serves files from `/shared/images/*.iso`, `/var/config/rest/downloads/*.{iso,qkview}`, and (BIG-IP only) `/var/tmp/qkviews/*.qkview`, streaming in `1 MiB` chunks using HTTP `Content-Range` (or single-response `200 OK` on BIG-IQ `/mgmt/shared/file-transfer/downloads/`), and automatically falls back to verified `64 KiB` SCP for other valid paths or when REST returns 404/is unavailable.
    - **Diagnostic QKView Generation & Downloads (`qkview`)**: On BIG-IP, calls `/mgmt/tm/util/qkview` (`-s0 -f /var/tmp/qkviews/<filename>`) or `/mgmt/cm/autodeploy/qkview` and downloads via REST with SCP fallback. On BIG-IQ, when REST `/mgmt/tm/util/qkview` or `/mgmt/tm/util/bash` is restricted, automatically routes directly to SSH/SCP (`/var/tmp` QKView generation and SCP retrieval).
 
@@ -32,7 +32,7 @@ By embedding both **iControl REST chunked transfer** and **verified native Go SC
 
 ### Architecture Comparison Matrix
 
-| Feature / Property | Automatic Failover (`auto`) | iControl REST (`icontrol`) | Native SCP over SSH (`scp`) |
+| Feature / Property | Automatic Fallback (`auto`) | iControl REST (`icontrol`) | Native SCP over SSH (`scp`) |
 | :--- | :--- | :--- | :--- |
 | **Default Selection** | **Yes (Default)** | Explicit `--method icontrol` | Explicit `--method scp` |
 | **Transport Protocol** | HTTPS or SSHv2 (Adaptive) | HTTPS (TLS 1.2 / 1.3) | SSHv2 |
@@ -45,6 +45,46 @@ By embedding both **iControl REST chunked transfer** and **verified native Go SC
 | **Download Source** | Validated `.iso` / `.qkview` paths | Autodeploy / `file-transfer/downloads` | Validated `.iso` / `.qkview` paths via `scp -f` |
 | **Authentication Methods** | Password, Token, mTLS, SSH Key, SSH Agent | Basic Auth / BIG-IQ Token (`/mgmt/shared/authn/login`), mTLS | SSH Key, SSH Agent (`SSH_AUTH_SOCK`), Password, PAM |
 | **Appliance Compatibility** | BIG-IP TMOS (v13+), BIG-IQ (v7+) | BIG-IP TMOS (v13+), BIG-IQ (v7+) | BIG-IP TMOS (v13+) or BIG-IQ (v7+) |
+
+---
+
+## Auto HA Peer Detection
+
+`myf5` can operate on every member of a BIG-IP high-availability device group rather than only the host you named.
+
+> **Terminology.** "Fallback" in this document always means switching **transport** (iControl REST ↔ SCP) to complete the same transfer. It has nothing to do with HA failover. **`myf5` never performs an HA failover and never changes any device's active/standby role.**
+
+### How detection works
+
+Detection issues a single read-only `GET /mgmt/tm/cm/device` and reports the device group exactly as the appliance describes it, including each member's hostname, management address and reported `failoverState`. There is no write path in this code at all.
+
+### Fan-out is opt-in (`--ha-peers`)
+
+| Command | Without `--ha-peers` | With `--ha-peers` |
+| :--- | :--- | :--- |
+| `qkview <host>` | One QKView from the named appliance. Detected peers are listed but not touched. | One QKView per group member — what Support generally needs for an HA pair. |
+| `push <host> <file>` | File staged on the named appliance only. | File staged on every group member, so both nodes hold it before any operator-run upgrade. |
+
+Fan-out is opt-in because including a peer means using the credentials you supplied for one host against a machine you did not name. Without the flag, peers are detected and displayed so you know the appliance is not standalone, but nothing is sent to them.
+
+### Safety properties
+
+- **Untrusted peer addresses.** Management addresses are reported *by the queried appliance*, so a misconfigured or compromised box could otherwise redirect a transfer. Every address is run through `ValidateHost` before it can become a target; rejected peers are listed with the reason and are never dialled.
+- **No overwrite on fan-out.** Per-device QKView filenames are forced when collecting from multiple nodes, so a shared `--dest` filename cannot have one node overwrite another's bundle.
+- **Non-fatal detection.** A standalone unit, an older build, BIG-IQ, or a permission-limited account simply continues against the named appliance alone.
+- **Partial-failure reporting.** If collection fails on some members, the run continues to the rest and reports which appliances failed, exiting non-zero.
+
+### Support case wizard
+
+`myf5 cases wizard` performs the same read-only detection in Step 1 and asks whether to include the detected peers, **defaulting to yes**. Included peers are recorded in the case description, since the MyF5 case schema has no HA peer attribute. The wizard never connects to a peer — it records only metadata the queried appliance already reported — which is why inclusion is the default there while CLI fan-out is opt-in.
+
+```bash
+# Collect a QKView from every HA group member
+myf5 bigip qkview 10.1.1.4 --user admin --ha-peers
+
+# Stage an image on every HA group member (no upgrade, no failover)
+myf5 bigip push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --ha-peers
+```
 
 ---
 
@@ -287,7 +327,7 @@ BIG-IQ stores managed software images and hotfixes in its centralized software r
 - **Token Authentication & Lockout Protection**: Authenticates via `POST /mgmt/shared/authn/login` with `{"username":"...","password":"..."}` (omitting `loginProviderName` per BIG-IQ REST API schema, with automatic fallback if required), refreshes tokens within 5 minutes of expiry via `POST /mgmt/shared/authn/exchange`, and stops immediately after 1 failed login attempt (`loginFailedErr`) to prevent appliance account lockout.
 - **Readiness Probes**: `myf5 bigiq ready <host>` (or `myf5 ready <host>`) exits `0` when `READY` and `1` when `NOT READY` or on error; on BIG-IQ, when `/mgmt/tm/sys/ready` returns `403`/`404`, it probes `/mgmt/shared/echo`, `/mgmt/cm/system/machineid-resolver`, and `/mgmt/shared/failover-state`.
 - **System Info & Serial (`info` / `serial`)**: Supports both live BIG-IQ hosts and offline `.qkview` archives (`pkg/bigip.InspectQKView`). On live BIG-IQ hosts, `GetSystemInfo` queries `/mgmt/shared/identified-devices/config/device-info` and `/mgmt/shared/resolver/device-groups/cm-shared-all-big-iqs/devices`, keeping hardware `ChassisSerialNumber` (`serialNumber`) distinct from UUID `machineId`.
-- **Upload Routing (`push`)**: Streams `512 KiB` `Content-Range` chunks to `/mgmt/cm/autodeploy/software-image-uploads/<filename>` for `.iso` images on BIG-IQ (or `/mgmt/shared/file-transfer/uploads/<filename>`), and automatically fails over (or routes directly when `--target bigiq` targets non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP when `webd` blocks `/mgmt/tm/util/bash` (`403 Forbidden`).
+- **Upload Routing (`push`)**: Streams `512 KiB` `Content-Range` chunks to `/mgmt/cm/autodeploy/software-image-uploads/<filename>` for `.iso` images on BIG-IQ (or `/mgmt/shared/file-transfer/uploads/<filename>`), and automatically falls back (or routes directly when `--target bigiq` targets non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP when `webd` blocks `/mgmt/tm/util/bash` (`403 Forbidden`).
 
 #### Check BIG-IQ Management Plane Readiness, Info & Serial
 ```bash
@@ -317,7 +357,7 @@ myf5 push 192.0.2.50 /var/tmp/BIGIP-17.1.1-0.0.6.iso \
 
 ---
 
-### 5. Downloading Files from Appliances (`pull` / `download` with Automatic Failover)
+### 5. Downloading Files from Appliances (`pull` / `download` with Automatic Transport Fallback)
 
 `myf5` supports bidirectional file transfer for `.iso` and `.qkview` artifacts using `myf5 bigip download`, `myf5 bigip pull`, `myf5 bigiq download`, `myf5 bigiq pull`, or the top-level `myf5 pull`:
 
@@ -476,7 +516,7 @@ $$\text{Start} = k \times 524288$$
 $$\text{End} = \min(\text{Start} + N - 1, S - 1)$$
 $$\text{Content-Range} = \text{Start}-\text{End}/S$$
 
-#### Remote File Promotion & BIG-IQ `webd` Failover
+#### Remote File Promotion & BIG-IQ `webd` Fallback
 When `--dest` is specified on `/mgmt/shared/file-transfer/uploads/`, `myf5` issues a post-upload REST request to `/mgmt/tm/util/bash`:
 - **Endpoint**: `POST /mgmt/tm/util/bash`
 - **Request Body**:
@@ -486,7 +526,7 @@ When `--dest` is specified on `/mgmt/shared/file-transfer/uploads/`, `myf5` issu
     "utilCmdArgs": "-c 'cp -f /var/config/rest/downloads/<filename> <destDir>/<filename>'"
   }
   ```
-On BIG-IQ, `webd` blocks `/mgmt/tm/util/bash` with `403 Forbidden`; `myf5` automatically fails over (or routes directly when `--target bigiq` targets non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP.
+On BIG-IQ, `webd` blocks `/mgmt/tm/util/bash` with `403 Forbidden`; `myf5` automatically falls back (or routes directly when `--target bigiq` targets non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP.
 
 ### 2. Native Go SCP Sink & Source Protocol Mechanics
 
@@ -517,4 +557,4 @@ On F5 BIG-IP appliances, user terminal access configuration directly affects SCP
   1. **Configure Advanced Shell**: If organization security policy allows, grant the account Advanced Shell (`bash`) access via `tmsh modify auth user <username> shell bash` followed by `tmsh save sys config`.
   2. **Authenticate as Root**: Use the appliance `root` user for direct `/shared/images` or system directory transfers via SCP.
   3. **Stage to `/var/tmp`**: Target `/var/tmp` for the SCP transfer (whitelisted), then move or extract files locally from TMOS.
-  4. **Leverage iControl REST Upload**: Use `--method icontrol` (or the default `--method auto` failover), which uploads files via `/mgmt/shared/file-transfer/uploads/` to `/var/config/rest/downloads/` and promotes them via `/mgmt/tm/util/bash` completely independent of the user's interactive login shell setting.
+  4. **Leverage iControl REST Upload**: Use `--method icontrol` (or the default `--method auto` fallback), which uploads files via `/mgmt/shared/file-transfer/uploads/` to `/var/config/rest/downloads/` and promotes them via `/mgmt/tm/util/bash` completely independent of the user's interactive login shell setting.
