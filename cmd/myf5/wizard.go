@@ -64,6 +64,10 @@ var (
 
 	// wizardDetectHAPeers performs read-only HA peer detection for Step 1.
 	// It never changes any device's active/standby role.
+	//
+	// Detection is a convenience, never something the operator waits on: it is
+	// bounded by its own short timeout so an unroutable or silently-dropping
+	// host cannot stall the wizard behind a full-length TCP connect.
 	wizardDetectHAPeers = func(ctx context.Context, host, user string, pwBytes []byte) (*bigip.HAGroup, error) {
 		pw := ""
 		if len(pwBytes) > 0 {
@@ -75,14 +79,23 @@ var (
 			Password:      pw,
 			PasswordBytes: cloneSecretBytes(pwBytes),
 			TargetType:    "BIG-IP",
+			Timeout:       haDetectTimeout,
 		})
 		if err != nil {
 			return nil, err
 		}
 		defer c.Zero()
-		return c.DiscoverHAPeers(ctx)
+
+		detectCtx, cancel := context.WithTimeout(ctx, haDetectTimeout)
+		defer cancel()
+		return c.DiscoverHAPeers(detectCtx)
 	}
 )
+
+// haDetectTimeout bounds wizard HA peer detection. It is deliberately short:
+// detection is optional metadata, and the wizard must stay responsive when the
+// appliance is unreachable.
+const haDetectTimeout = 10 * time.Second
 
 // detectSystemTimezone returns an F5-compatible timezone string, e.g. "(GMT -05:00) EST".
 func detectSystemTimezone() string {

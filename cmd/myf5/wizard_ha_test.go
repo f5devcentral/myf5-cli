@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"myf5-cli/pkg/bigip"
 )
@@ -35,8 +36,32 @@ func runHAPrompt(t *testing.T, input string, group *bigip.HAGroup, detectErr err
 	var out bytes.Buffer
 	opts := &CaseWizardOptions{}
 	reader := bufio.NewReader(strings.NewReader(input))
-	err := promptWizardHAPeers(context.Background(), reader, &out, "10.0.0.10", "admin", nil, opts)
+	// A password must be present: detection is skipped without a REST credential.
+	err := promptWizardHAPeers(context.Background(), reader, &out, "10.0.0.10", "admin", []byte("pw"), opts)
 	return out.String(), opts, err
+}
+
+// Without a REST credential (SSH-key auth) detection cannot run, so it must be
+// skipped silently rather than stalling the wizard on a doomed connection.
+func TestWizardHAPeersSkippedWithoutPassword(t *testing.T) {
+	called := false
+	stubHADetect(t, func(context.Context, string, string, []byte) (*bigip.HAGroup, error) {
+		called = true
+		return twoNodeGroup(), nil
+	})
+
+	var out bytes.Buffer
+	opts := &CaseWizardOptions{}
+	reader := bufio.NewReader(strings.NewReader(""))
+	if err := promptWizardHAPeers(context.Background(), reader, &out, "10.0.0.10", "admin", nil, opts); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if called {
+		t.Error("detection must not be attempted without a REST credential")
+	}
+	if out.String() != "" {
+		t.Errorf("expected no output when detection is skipped, got:\n%s", out.String())
+	}
 }
 
 // Peers are included by default: pressing Enter must accept them.
@@ -167,6 +192,29 @@ func TestApplyHAPeersAppendsToDescription(t *testing.T) {
 func TestApplyHAPeersHandlesNils(t *testing.T) {
 	applyHAPeersToWizard(nil, &CaseWizardOptions{})
 	applyHAPeersToWizard(twoNodeGroup(), nil)
+}
+
+// The real detector must be bounded. Without its own timeout, an unroutable
+// host stalls the wizard until the whole test binary is killed, which is how
+// this first reached CI.
+func TestWizardDetectHAPeersIsTimeBounded(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping network-timeout test in short mode")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// 203.0.113.0/24 is TEST-NET-3 (RFC 5737): reserved for documentation
+		// and guaranteed not to be routed, so this connect cannot succeed.
+		_, _ = wizardDetectHAPeers(context.Background(), "203.0.113.1", "admin", []byte("pw"))
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(haDetectTimeout + 20*time.Second):
+		t.Fatalf("HA peer detection did not return within its %s timeout", haDetectTimeout)
+	}
 }
 
 func TestIsNoAnswer(t *testing.T) {

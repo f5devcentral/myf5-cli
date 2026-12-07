@@ -35,6 +35,14 @@ func promptWizardHAPeers(
 		return nil
 	}
 
+	// Peer detection reads /mgmt/tm/cm/device over iControl REST, which needs a
+	// password. When the operator authenticated with an SSH key there is no REST
+	// credential to use, so skip silently rather than make them wait for a
+	// connection attempt that cannot succeed.
+	if len(pwBytes) == 0 {
+		return nil
+	}
+
 	fmt.Fprintln(out, "Checking for HA peers (read-only)...")
 	group, err := wizardDetectHAPeers(ctx, host, user, pwBytes)
 	if err != nil {
