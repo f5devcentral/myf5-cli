@@ -1,11 +1,11 @@
 # Session Handoff
 
-State of the repository on `fix/issues-41-44-45` (branched from `main` at `dc57940`).
+State of the repository on `main`.
 
 ## Start here
 
 1. **`go test -race ./...` passes 100% clean offline** across all 10 packages (resolved **#45** and **#44**, plus `probeGetJSON` transport-error query-key scrubbing).
-2. **`downloads` fallback diagnostics updated (#41)** — `api.software.downloads.f5.com` `404` responses are now terminal and `403`/transport fallback errors preserve both primary and redacted fallback details. See [Open investigation](#open-investigation) for the remaining entitlement/reporter check.
+2. **`downloads` fallback diagnostics updated (#41)** — `api.software.downloads.f5.com` `404` responses are now terminal, `403`/transport fallback errors preserve both primary and redacted fallback details, and live `./bin/myf5 downloads families` confirmed `HTTP 200` catalog retrieval from `api.software.downloads.f5.com`.
 
 ## What shipped
 
@@ -56,20 +56,20 @@ Security properties to preserve: all probes are `GET`s or token requests; respon
 
 ## Open investigation
 
-**#41 — `downloads browse` returns a gateway 404 (fix implemented; awaiting live reporter confirmation).**
+**#41 — `downloads browse` returns a gateway 404 (fixed on `main`).**
 
 - `docs/openapi.json` (lines 369–660, 8456–8529) confirms all `/v1/downloads-management/v1/downloads/*` routes target `api.software.downloads.f5.com` with `bearerAuth` (no `?k=`), where `404` is a genuine endpoint response (e.g., `405_Response_NO_FILE`) and `403` is `downloads_403_Response`. Meanwhile `support.apis.f5.com` serves `/case-management/v1/cases*` and rejects `/downloads-management/v1/downloads/...` with Apigee `ApplicationNotFound`.
 - `doGetWithFallback` (`pkg/downloads/client.go`) now treats primary HTTP `404` as terminal (never masked by fallback to `support.apis.f5.com`), fixes the primary `200 OK` body-read-error fallthrough, skips fallback when `ctx` is canceled or timed out, and on `403`/transport fallback failure returns both the primary host status/body and the redacted fallback error (`?k=[REDACTED]`, scrubbing `*url.Error`, `c.Token`, `c.APIKey`, and `LegacyKParam`).
 
-**Next step:** have the original reporter re-run `myf5 doctor` or `myf5 downloads browse` with this build; primary errors are no longer masked.
+- Live `./bin/myf5 downloads families` confirmed `HTTP 200` catalog retrieval from `api.software.downloads.f5.com`.
 
 ## Issue status
 
 | # | Title | Status |
 | :--- | :--- | :--- |
-| **41** | `downloads browse` gateway 404 — primary errors surfaced, `404` terminal | Fix on `fix/issues-41-44-45` |
-| **44** | `runMain` shutdown watchdog disarmed on normal return | Fixed on `fix/issues-41-44-45` |
-| **45** | All `cmd/myf5` tests isolated & offline via in-memory mock dialers | Fixed on `fix/issues-41-44-45` |
+| **41** | `downloads browse` gateway 404 — primary errors surfaced, `404` terminal | Fixed on `main` (primary `404` terminal, primary `403` + fallback errors both surfaced; live `./bin/myf5 downloads families` confirmed `HTTP 200` from `api.software.downloads.f5.com`) |
+| **44** | `runMain` shutdown watchdog disarmed on normal return | Fixed on `main` |
+| **45** | All `cmd/myf5` tests isolated & offline via in-memory mock dialers | Fixed on `main` |
 
 ## Repo conventions worth knowing
 

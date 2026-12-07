@@ -518,7 +518,7 @@ Have a feature request, encountered unexpected behavior, or want to submit an en
 | **[MyF5 Downloads & GeoDB Guide](docs/downloads.md)** | Catalog hierarchy, automated GeoDB updates, and end-to-end download & push workflows. |
 | **[Zero-Secret Security Architecture](docs/credentials.md)** | Process isolation, credentials file permissions, SSH keys, and environment setup. |
 | **[Network, DNS & Firewall Architecture](docs/network_and_firewall.md)** | Egress firewall requirements (TCP 443), proxy routing, and F5 cloud service endpoints. |
-| **[Session Handoff Notes](HANDOFF.md)** | Current repository state for contributors picking up work: recent changes, known-red tests, test-harness pitfalls, and open investigations. |
+| **[Session Handoff Notes](HANDOFF.md)** | Recent architectural updates, HA peer detection & transport-fallback invariants, and contributor notes. |
 
 ### Reference F5 Knowledge Base Articles
 
