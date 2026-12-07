@@ -19,7 +19,18 @@ import (
 )
 
 func printDoctorUsage() {
-	_, _ = io.WriteString(os.Stdout, `myf5 doctor - Verify credentials, proxy egress, DNS, and firewall egress
+	_, _ = io.WriteString(os.Stdout, `myf5 doctor - Diagnose credentials, proxy egress, DNS, firewall egress, OAuth and API health
+
+Runs a full end-to-end audit:
+    1. Credential presence and file permissions
+    2. Outbound proxy configuration
+    3. DNS resolution and TCP 443 reachability
+    4. OAuth2 token acquisition (MyF5 and, if configured, iHealth)
+    5. Authenticated read-only probes of the real API endpoints
+
+Steps 4 and 5 are what distinguish a credential problem from a gateway
+routing problem: reachability alone only proves a host accepted a TCP
+connection, not that it will honour a token or route a request path.
 
 USAGE:
     myf5 doctor [--configure | init] [--profile <name>] [--no-prompt] [--proxy <url>]
@@ -31,6 +42,10 @@ OPTIONS:
                                 %USERPROFILE%\.f5api_credentials on Windows)
     --profile <name>            Credentials profile to audit or configure (default: default)
     --no-prompt                 Never prompt interactively even when attached to a TTY
+    --explain                   Print every diagnostic scenario doctor can report, with
+                                the exact message and remediation text for each, without
+                                contacting any network service. Use this to see what a
+                                given failure will look like before you hit it.
 
 SECURITY:
     Client secrets are read with terminal echo suppressed and scrubbed from memory.
@@ -158,6 +173,7 @@ func runDoctorCredentialSetup(in io.Reader, out io.Writer, profile, targetPath s
 func handleDoctor(ctx context.Context, args []string) {
 	configure := false
 	noPrompt := false
+	explain := false
 	profile := "default"
 
 	for i := 0; i < len(args); i++ {
@@ -168,6 +184,8 @@ func handleDoctor(ctx context.Context, args []string) {
 			return
 		case a == "--configure" || a == "--init" || a == "--setup" || a == "configure" || a == "init" || a == "setup":
 			configure = true
+		case a == "--explain" || a == "--scenarios" || a == "explain":
+			explain = true
 		case a == "--no-prompt":
 			noPrompt = true
 		case a == "--profile":
@@ -180,6 +198,11 @@ func handleDoctor(ctx context.Context, args []string) {
 			exitFunc(1)
 			return
 		}
+	}
+
+	if explain {
+		explainDoctorScenarios()
+		return
 	}
 
 	fmt.Println("=== myf5 System Doctor & Security Audit ===")
@@ -304,6 +327,15 @@ func handleDoctor(ctx context.Context, args []string) {
 			conn.Close()
 			fmt.Printf("   [PASS] %-25s (%s%s): Reachable\n", ep.name, ep.fqdn, viaMsg)
 		}
+	}
+
+	// 4 & 5. Authentication and live endpoint diagnostics.
+	//
+	// Reachability alone proved nothing about whether the APIs actually work:
+	// a completed TCP handshake says the host is up, not that it will route a
+	// path or honour a token. These probes exercise the real request paths.
+	if runAPIDiagnostics(ctx, profile) {
+		hasError = true
 	}
 
 	fmt.Println("\nDoctor audit complete.")
