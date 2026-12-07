@@ -280,7 +280,7 @@ func handleF5OS(ctx context.Context, args []string) {
 		if arg == "--" {
 			positional = append(positional, actionArgs[i+1:]...)
 			break
-		} else if arg == "--password" || arg == "--pass" || arg == "-P" || arg == "--token" || arg == "--secret" || arg == "--ssh-passphrase" {
+		} else if isSecretFlag(arg) {
 			rejectSecretFlag(arg)
 		} else if arg == "--user" || arg == "-u" {
 			user = requireFlagValue(actionArgs, i, arg)
@@ -398,7 +398,7 @@ func handleF5OS(ctx context.Context, args []string) {
 		} else if arg == "--json" {
 			jsonOutput = true
 		} else if strings.HasPrefix(arg, "-") {
-			fmt.Fprintf(os.Stderr, "[ERROR] Unknown flag %q\n", arg)
+			fmt.Fprintf(os.Stderr, "[ERROR] Unknown flag %q\n", auth.RedactFlagArg(arg))
 			exitFunc(1)
 		} else {
 			positional = append(positional, arg)
@@ -649,7 +649,7 @@ func handleF5OS(ctx context.Context, args []string) {
 		dlLogFn := func(format string, a ...any) {
 			if bar != nil {
 				bar.Abort("Primary download failed")
-				fmt.Printf("\n[FAILOVER] "+format+"\n", a...)
+				fmt.Printf("\n[FALLBACK] "+format+"\n", a...)
 				bar = progress.NewBar(0, "Downloading via fallback")
 			}
 		}
@@ -763,7 +763,7 @@ func handleF5OS(ctx context.Context, args []string) {
 		logFn := func(format string, a ...any) {
 			if bar != nil {
 				bar.Abort("Primary upload failed")
-				fmt.Printf("\n[FAILOVER] "+format+"\n", a...)
+				fmt.Printf("\n[FALLBACK] "+format+"\n", a...)
 				bar = progress.NewBar(fi.Size(), "Uploading via fallback")
 			}
 		}
@@ -856,7 +856,7 @@ func handleF5OS(ctx context.Context, args []string) {
 		logFn := func(format string, a ...any) {
 			if bar != nil {
 				bar.Abort("Primary download failed")
-				fmt.Printf("\n[FAILOVER] "+format+"\n", a...)
+				fmt.Printf("\n[FALLBACK] "+format+"\n", a...)
 				bar = progress.NewBar(0, "Downloading via fallback")
 			}
 		}

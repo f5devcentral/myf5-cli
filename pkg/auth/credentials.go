@@ -48,6 +48,20 @@ var ForbiddenSecretFlags = []string{
 	"-key",
 }
 
+// RedactFlagArg returns a CLI argument safe to print in diagnostics.
+//
+// An argument in `--flag=value` form may carry a secret in the value, so only
+// the flag name is retained and the value is replaced with a placeholder.
+// Diagnostics must never echo a raw argument: doing so copies a secret that
+// was merely in the process table into CI console logs, terminal scrollback
+// and anything else capturing stderr, which outlives the process itself.
+func RedactFlagArg(arg string) string {
+	if i := strings.IndexByte(arg, '='); i >= 0 {
+		return arg[:i] + "=<redacted>"
+	}
+	return arg
+}
+
 // CheckNoCLISecrets validates that no forbidden secret arguments exist in argv.
 func CheckNoCLISecrets(args []string) error {
 	for _, arg := range args {
@@ -59,7 +73,7 @@ func CheckNoCLISecrets(args []string) error {
 						"CLI arguments expose secrets in process listings (ps aux), system logs, and shell history.\n"+
 						"Please store API credentials in environment variables (F5_CLIENT_ID, F5_CLIENT_SECRET) or ~/.f5api_credentials.\n"+
 						"For BIG-IP appliances, use BIGIP_PASSWORD environment variable or interactive masked prompt",
-					arg,
+					RedactFlagArg(arg),
 				)
 			}
 		}

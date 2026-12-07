@@ -376,3 +376,42 @@ func TestCredentialsGoString(t *testing.T) {
 		t.Errorf("GoString() = %q, want String() = %q", gs, c.String())
 	}
 }
+
+func TestRedactFlagArg(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"--pass=hunter2", "--pass=<redacted>"},
+		{"--password=s3cr3t", "--password=<redacted>"},
+		{"--ssh-passphrase=abc", "--ssh-passphrase=<redacted>"},
+		{"--pass", "--pass"},
+		{"--bogus", "--bogus"},
+		{"--token=a=b=c", "--token=<redacted>"},
+		{"=leading", "=<redacted>"},
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := RedactFlagArg(c.in); got != c.want {
+			t.Errorf("RedactFlagArg(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// A rejection message must never echo the secret it is rejecting: that copies
+// a process-table exposure into CI logs and terminal scrollback.
+func TestCheckNoCLISecretsDoesNotEchoSecret(t *testing.T) {
+	const secret = "hunter2SuperSecret"
+	for _, arg := range []string{
+		"--password=" + secret,
+		"--client-secret=" + secret,
+		"--token=" + secret,
+		"--api-key=" + secret,
+		"--PASSWORD=" + secret,
+	} {
+		err := CheckNoCLISecrets([]string{arg})
+		if err == nil {
+			t.Fatalf("CheckNoCLISecrets(%q) returned nil, want rejection", arg)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error for %q leaked the secret value: %s", arg, err.Error())
+		}
+	}
+}

@@ -176,7 +176,7 @@ func handleDoctor(ctx context.Context, args []string) {
 		case strings.HasPrefix(a, "--profile="):
 			profile = strings.TrimPrefix(a, "--profile=")
 		case strings.HasPrefix(a, "-"):
-			fmt.Fprintf(os.Stderr, "[ERROR] Unknown flag %q. Run 'myf5 doctor --help' for usage.\n", a)
+			fmt.Fprintf(os.Stderr, "[ERROR] Unknown flag %q. Run 'myf5 doctor --help' for usage.\n", auth.RedactFlagArg(a))
 			exitFunc(1)
 			return
 		}

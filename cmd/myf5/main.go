@@ -301,12 +301,16 @@ USAGE:
     myf5 %s ready <host>
     myf5 %s info <host | file.qkview> [--json]
     myf5 %s serial <host | file.qkview> [--json]
-    myf5 %s qkview <host> [--dest <path>] [--keep-remote] [--method auto|icontrol|scp]
-    myf5 %s push <host> <file> [--dest <path>] [--apply-geoip] [--method auto|icontrol|scp]
+    myf5 %s qkview <host> [--ha-peers] [--dest <path>] [--keep-remote] [--method auto|icontrol|scp]
+    myf5 %s push <host> <file> [--ha-peers] [--dest <path>] [--apply-geoip] [--method auto|icontrol|scp]
     myf5 %s download <host> <remote-file> [-o <dest>] [--method auto|icontrol|scp]
     myf5 %s geoip <host> <zip-path> [--keep-extracted] [--method auto|icontrol|scp] [--json]
 
 OPTIONS:
+    --ha-peers              Auto HA peer detection: also collect a QKView from,
+                            or stage the pushed file on, every detected HA peer.
+                            Detection is read-only -- this never triggers a
+                            failover or changes any device's active/standby role.
     --user <username>       Appliance username (default: admin)
     --port <port>           Port override (default: 443 for REST, 22 for SCP)
     -i <key-path>           SSH private key file
@@ -323,12 +327,15 @@ OPTIONS:
 }
 
 func printPushUsage() {
-	fmt.Println(`myf5 push - Transfer Files to BIG-IP / BIG-IQ with Automatic Failover
+	fmt.Println(`myf5 push - Transfer Files to BIG-IP / BIG-IQ (automatic REST/SCP fallback)
 
 USAGE:
     myf5 push <host> <file> [options]
 
 OPTIONS:
+    --ha-peers              Also stage the file on every detected HA peer.
+                            Peer detection is read-only; this never triggers a
+                            failover or changes any device's active/standby role.
     --target <type>         Target appliance type: auto, bigip, or bigiq (default: auto)
     --dest <path>           Remote destination directory (default: /shared/images)
     --apply-geoip           Post-upload: automatically extract and apply GeoIP RPMs to TMM (BIG-IP only)
@@ -343,7 +350,7 @@ OPTIONS:
 }
 
 func printPullUsage() {
-	fmt.Println(`myf5 pull - Retrieve Files from BIG-IP / BIG-IQ with Automatic Failover
+	fmt.Println(`myf5 pull - Retrieve Files from BIG-IP / BIG-IQ (automatic REST/SCP fallback)
 
 USAGE:
     myf5 pull <host> <remote-file> [options]
@@ -440,8 +447,8 @@ COMMANDS:
     bigip        Manage BIG-IP TMOS appliances (ready check, info, serial, QKView generation, push, download)
     bigiq        Manage BIG-IQ appliances (ready check, info, serial, QKView generation, push, download)
     f5os         Manage F5OS appliances — rSeries & VELOS (ready, info, serial, qkview, push, pull, ls)
-    push         Push software downloads or files to BIG-IP / BIG-IQ (auto failover)
-    pull         Download files from BIG-IP / BIG-IQ (auto failover)
+    push         Push software downloads or files to BIG-IP / BIG-IQ (auto HA peer detection)
+    pull         Download files from BIG-IP / BIG-IQ (REST/SCP fallback)
     geoip        Apply GeoIP database package to BIG-IP appliance (alias: bigip geoip)
     proxy        View or configure HTTP/HTTPS/SOCKS5 egress proxy
     doctor       Verify API credentials, DNS, and network firewall egress
@@ -1459,7 +1466,7 @@ func handleCases(ctx context.Context, args []string) {
 			case "--json":
 				outputJSON = true
 			default:
-				fmt.Fprintf(os.Stderr, "Unknown flag %q\n\nUsage: myf5 cases list [--all] [--json]\n", a)
+				fmt.Fprintf(os.Stderr, "Unknown flag %q\n\nUsage: myf5 cases list [--all] [--json]\n", auth.RedactFlagArg(a))
 				exitFunc(1)
 			}
 		}
@@ -1495,7 +1502,7 @@ func handleCases(ctx context.Context, args []string) {
 			case "--json":
 				outputJSON = true
 			default:
-				fmt.Fprintf(os.Stderr, "Unknown flag %q\n\nUsage: myf5 cases metadata [--json]\n", a)
+				fmt.Fprintf(os.Stderr, "Unknown flag %q\n\nUsage: myf5 cases metadata [--json]\n", auth.RedactFlagArg(a))
 				exitFunc(1)
 			}
 		}
@@ -1780,7 +1787,7 @@ func handleCaseCreate(ctx context.Context, client *cases.Client, args []string) 
 		}
 		field, known := flagToField[a]
 		if !known {
-			fmt.Fprintf(os.Stderr, "Unknown flag %q\n\n%s\n", a, caseCreateUsage)
+			fmt.Fprintf(os.Stderr, "Unknown flag %q\n\n%s\n", auth.RedactFlagArg(a), caseCreateUsage)
 			exitFunc(1)
 		}
 		if i+1 >= len(args) {
@@ -1919,7 +1926,7 @@ func handleIHealth(ctx context.Context, args []string) {
 			case "--json":
 				outputJSON = true
 			default:
-				fmt.Fprintf(os.Stderr, "Unknown flag %q\n\nUsage: myf5 ihealth list [--json]\n", a)
+				fmt.Fprintf(os.Stderr, "Unknown flag %q\n\nUsage: myf5 ihealth list [--json]\n", auth.RedactFlagArg(a))
 				exitFunc(1)
 			}
 		}
@@ -2036,8 +2043,26 @@ func requireFlagValue(args []string, i int, flagName string) string {
 }
 
 func rejectSecretFlag(flagName string) {
-	fmt.Fprintf(os.Stderr, "[SECURITY ERROR] Passing passwords or secrets via command-line flags (%s) is prohibited because CLI arguments are exposed in the OS process table. Use environment variables or the interactive prompt.\n", flagName)
+	fmt.Fprintf(os.Stderr, "[SECURITY ERROR] Passing passwords or secrets via command-line flags (%s) is prohibited because CLI arguments are exposed in the OS process table. Use environment variables or the interactive prompt.\n", auth.RedactFlagArg(flagName))
 	exitFunc(1)
+}
+
+// tier2SecretFlags are the appliance-subcommand flags that carry a secret
+// value. They are rejected in addition to auth.ForbiddenSecretFlags, which is
+// enforced globally before dispatch.
+var tier2SecretFlags = []string{"--password", "--pass", "-P", "--token", "--secret", "--ssh-passphrase"}
+
+// isSecretFlag reports whether arg is a Tier 2 secret flag, in either the
+// bare (`--pass`) or inline (`--pass=value`) form. Matching the inline form
+// here keeps it from falling through to an unknown-flag handler, which would
+// echo the secret to stderr.
+func isSecretFlag(arg string) bool {
+	for _, f := range tier2SecretFlags {
+		if arg == f || strings.HasPrefix(arg, f+"=") {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveApplianceCreds(host, targetKind, flagUser, flagCert, flagKey, flagIdentity string, isSCP bool) ApplianceCreds {
@@ -2244,14 +2269,17 @@ func handlePush(ctx context.Context, args []string) {
 	applyGeoIP := false
 	keepExtracted := false
 	jsonOutput := false
+	haPeers := false
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
 			positional = append(positional, args[i+1:]...)
 			break
-		} else if arg == "--password" || arg == "--pass" || arg == "-P" || arg == "--token" || arg == "--secret" || arg == "--ssh-passphrase" {
+		} else if isSecretFlag(arg) {
 			rejectSecretFlag(arg)
+		} else if arg == "--ha-peers" || arg == "--ha" {
+			haPeers = true
 		} else if arg == "--user" || arg == "-u" {
 			user = requireFlagValue(args, i, arg)
 			i++
@@ -2331,7 +2359,7 @@ func handlePush(ctx context.Context, args []string) {
 		} else if arg == "--json" {
 			jsonOutput = true
 		} else if strings.HasPrefix(arg, "-") {
-			fmt.Fprintf(os.Stderr, "[ERROR] Unknown flag %q\n", arg)
+			fmt.Fprintf(os.Stderr, "[ERROR] Unknown flag %q\n", auth.RedactFlagArg(arg))
 			exitFunc(1)
 		} else {
 			positional = append(positional, arg)
@@ -2361,7 +2389,19 @@ func handlePush(ctx context.Context, args []string) {
 
 	creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp" || method == "ssh")
 
-	executePushToApplianceWithKnownHosts(ctx, host, localFile, method, destPath, creds.User, port, creds.Identity, creds.KnownHosts, creds.TargetKind, creds.Cert, creds.Key, applyGeoIP, keepExtracted, jsonOutput)
+	// Auto HA peer detection (read-only). With --ha-peers the image is staged on
+	// every member of the device group; no upgrade or failover is ever triggered.
+	targets := detectHATargets(ctx, host, creds.TargetKind, creds.User, creds.Password, nil, creds.Cert, creds.Key, port, haPeers, jsonOutput)
+	for idx, tgt := range targets {
+		if banner := describeHATarget(tgt, idx, len(targets)); banner != "" {
+			fmt.Print(banner)
+		}
+		executePushToApplianceWithKnownHosts(ctx, tgt.Host, localFile, method, destPath, creds.User, port, creds.Identity, creds.KnownHosts, creds.TargetKind, creds.Cert, creds.Key, applyGeoIP, keepExtracted, jsonOutput)
+	}
+	if len(targets) > 1 {
+		fmt.Printf("\nStaged %s on %d HA group member(s). No upgrade or failover was performed.\n",
+			filepath.Base(localFile), len(targets))
+	}
 }
 
 func handlePull(ctx context.Context, args []string) {
@@ -2386,7 +2426,7 @@ func handlePull(ctx context.Context, args []string) {
 		if arg == "--" {
 			positional = append(positional, args[i+1:]...)
 			break
-		} else if arg == "--password" || arg == "--pass" || arg == "-P" || arg == "--token" || arg == "--secret" || arg == "--ssh-passphrase" {
+		} else if isSecretFlag(arg) {
 			rejectSecretFlag(arg)
 		} else if arg == "--user" || arg == "-u" {
 			user = requireFlagValue(args, i, arg)
@@ -2463,7 +2503,7 @@ func handlePull(ctx context.Context, args []string) {
 		} else if strings.HasPrefix(arg, "--key-file=") {
 			certKeyPath = strings.TrimPrefix(arg, "--key-file=")
 		} else if strings.HasPrefix(arg, "-") {
-			fmt.Fprintf(os.Stderr, "[ERROR] Unknown flag %q\n", arg)
+			fmt.Fprintf(os.Stderr, "[ERROR] Unknown flag %q\n", auth.RedactFlagArg(arg))
 			exitFunc(1)
 		} else {
 			positional = append(positional, arg)
@@ -2568,13 +2608,14 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 	applyGeoIP := false
 	keepExtracted := false
 	jsonOutput := false
+	haPeers := false
 
 	for i := 0; i < len(actionArgs); i++ {
 		arg := actionArgs[i]
 		if arg == "--" {
 			positional = append(positional, actionArgs[i+1:]...)
 			break
-		} else if arg == "--password" || arg == "--pass" || arg == "-P" || arg == "--token" || arg == "--secret" || arg == "--ssh-passphrase" {
+		} else if isSecretFlag(arg) {
 			rejectSecretFlag(arg)
 		} else if arg == "--user" || arg == "-u" {
 			user = requireFlagValue(actionArgs, i, arg)
@@ -2637,6 +2678,8 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 			certKeyPath = strings.TrimPrefix(arg, "--key-file=")
 		} else if arg == "--keep-remote" || arg == "--no-delete" || arg == "--no-cleanup" {
 			keepRemote = true
+		} else if arg == "--ha-peers" || arg == "--ha" {
+			haPeers = true
 		} else if arg == "--apply-geoip" || arg == "--geoip" {
 			applyGeoIP = true
 		} else if arg == "--keep-extracted" {
@@ -2644,7 +2687,7 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 		} else if arg == "--json" {
 			jsonOutput = true
 		} else if strings.HasPrefix(arg, "-") {
-			fmt.Fprintf(os.Stderr, "[ERROR] Unknown flag %q\n", arg)
+			fmt.Fprintf(os.Stderr, "[ERROR] Unknown flag %q\n", auth.RedactFlagArg(arg))
 			exitFunc(1)
 		} else {
 			positional = append(positional, arg)
@@ -2800,7 +2843,21 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 		host := positional[0]
 		localFile := positional[1]
 		creds := resolveApplianceCredsWithKnownHosts(host, targetKind, user, certPath, certKeyPath, keyPath, knownHostsPath, method == "scp")
-		executePushToApplianceWithKnownHosts(ctx, host, localFile, method, destPath, creds.User, port, creds.Identity, creds.KnownHosts, creds.TargetKind, creds.Cert, creds.Key, applyGeoIP, keepExtracted, jsonOutput)
+
+		// Auto HA peer detection (read-only). With --ha-peers the same image is
+		// staged on every member of the device group, so both nodes hold it
+		// before any upgrade is performed by the operator.
+		pushTargets := detectHATargets(ctx, host, creds.TargetKind, creds.User, creds.Password, nil, creds.Cert, creds.Key, port, haPeers, jsonOutput)
+		for idx, tgt := range pushTargets {
+			if banner := describeHATarget(tgt, idx, len(pushTargets)); banner != "" {
+				fmt.Print(banner)
+			}
+			executePushToApplianceWithKnownHosts(ctx, tgt.Host, localFile, method, destPath, creds.User, port, creds.Identity, creds.KnownHosts, creds.TargetKind, creds.Cert, creds.Key, applyGeoIP, keepExtracted, jsonOutput)
+		}
+		if len(pushTargets) > 1 {
+			fmt.Printf("\nStaged %s on %d HA group member(s). No upgrade or failover was performed.\n",
+				filepath.Base(localFile), len(pushTargets))
+		}
 
 	case "geoip":
 		if len(positional) != 2 {
@@ -3000,65 +3057,37 @@ func handleAppliance(ctx context.Context, targetKind string, args []string) {
 		}
 		defer qkOpts.Zero()
 
-		spinner := progress.NewSpinner(fmt.Sprintf("Generating diagnostic QKView on %s", host))
-		spinner.Start()
+		// Auto HA peer detection (read-only). With --ha-peers this collects a
+		// QKView from every member of the device group, which is what support
+		// almost always needs: one bundle per node, captured together.
+		targets := detectHATargets(ctx, host, targetKind, creds.User, pw, pwBytes, creds.Cert, creds.Key, port, haPeers, jsonOutput)
 
-		genLogFn := func(format string, args ...any) {
-			spinner.SetMessage(fmt.Sprintf(format, args...))
+		var failedHosts []string
+		for idx, tgt := range targets {
+			if banner := describeHATarget(tgt, idx, len(targets)); banner != "" {
+				fmt.Print(banner)
+			}
+
+			// Per-device filename: a shared --dest .qkview name would have each
+			// node overwrite the previous node's bundle.
+			deviceFilename := requestedFilename
+			if len(targets) > 1 {
+				deviceFilename = ""
+			}
+
+			ok := collectQKViewFromHost(ctx, tgt, deviceFilename, destPath, keepRemote, len(targets) > 1, qkOpts)
+			if !ok {
+				failedHosts = append(failedHosts, tgt.Label)
+			}
 		}
 
-		remoteFile, genMethod, err := bigip.GenerateQKViewWithFailover(ctx, host, requestedFilename, true, qkOpts, genLogFn, func(status string) {
-			spinner.SetMessage(status)
-		})
-		if err != nil {
-			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-				spinner.Abort("QKView generation cancelled by user.")
-				fmt.Fprintln(os.Stderr, "\n[CANCELLED] Operation aborted by user.")
-				exitFunc(130)
-			}
-			spinner.Fail(fmt.Sprintf("QKView generation failed: %v", err))
+		if len(failedHosts) > 0 {
+			fmt.Fprintf(os.Stderr, "\n[ERROR] QKView collection failed on %d of %d appliance(s): %s\n",
+				len(failedHosts), len(targets), strings.Join(failedHosts, ", "))
 			exitFunc(1)
 		}
-		spinner.Success(fmt.Sprintf("QKView generated on appliance (%s): /var/tmp/qkviews/%s", strings.ToUpper(string(genMethod)), remoteFile))
-
-		destFile := filepath.Join(getDefaultDownloadsDir(), remoteFile)
-		if destPath != "" {
-			if fi, err := os.Stat(destPath); err == nil && fi.IsDir() {
-				destFile = filepath.Join(destPath, remoteFile)
-			} else {
-				destFile = destPath
-			}
-		}
-
-		bar := progress.NewBar(0, "Downloading diagnostic QKView")
-		dlLogFn := func(format string, args ...any) {
-			bar.Abort("Primary download failed")
-			fmt.Printf("\n[FAILOVER] "+format+"\n", args...)
-			bar = progress.NewBar(0, "Downloading via fallback")
-		}
-		savedFile, methodUsed, err := bigip.DownloadFileWithFailover(ctx, host, "/var/tmp/qkviews/"+remoteFile, destFile, qkOpts, dlLogFn, func(transferred, total int64) {
-			bar.Total = total
-			bar.Update(transferred)
-		})
-		if err != nil {
-			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-				bar.Abort("QKView download cancelled by user.")
-				fmt.Fprintln(os.Stderr, "\n[CANCELLED] Operation aborted by user.")
-				exitFunc(130)
-			}
-			bar.Abort(fmt.Sprintf("Download failed: %v", err))
-			exitFunc(1)
-		}
-		bar.Finish(fmt.Sprintf("Diagnostic QKView saved (%s) to %s", strings.ToUpper(string(methodUsed)), savedFile))
-
-		if !keepRemote {
-			if cleanupErr := bigip.DeleteQKViewWithFailover(ctx, host, remoteFile, qkOpts); cleanupErr != nil {
-				fmt.Fprintf(os.Stderr, "[WARNING] Failed to clean up appliance temporary file /var/tmp/qkviews/%s: %v\n", remoteFile, cleanupErr)
-			} else {
-				fmt.Printf("Appliance temporary file /var/tmp/qkviews/%s cleaned up.\n", remoteFile)
-			}
-		} else {
-			fmt.Printf("Appliance temporary file preserved at /var/tmp/qkviews/%s (--keep-remote).\n", remoteFile)
+		if len(targets) > 1 {
+			fmt.Printf("\nCollected %d QKView bundle(s) across the HA group.\n", len(targets))
 		}
 
 	default:
@@ -3230,7 +3259,7 @@ func resolveApplianceSystemInfoWithKnownHosts(ctx context.Context, host string, 
 }
 
 // executePushToAppliance handles streaming upload of a local file to a BIG-IP or BIG-IQ appliance
-// via either iControl REST chunked transfer or SCP over SSH, with automatic seamless failover.
+// via either iControl REST chunked transfer or SCP over SSH, with automatic seamless fallback between transfer methods.
 func executePushToAppliance(
 	ctx context.Context,
 	host, localPath, method, destPath, user string,
@@ -3365,11 +3394,11 @@ func executePushToApplianceWithKnownHosts(
 				bar.Abort("Primary upload method failed")
 				bar = nil
 			}
-			fmt.Printf("\n[FAILOVER] "+format+"\n", args...)
+			fmt.Printf("\n[FALLBACK] "+format+"\n", args...)
 		}
 	} else {
 		logFn = func(format string, args ...any) {
-			logger.Get().Info("[FAILOVER] "+format, args...)
+			logger.Get().Info("[FALLBACK] "+format, args...)
 		}
 	}
 
@@ -3483,7 +3512,7 @@ func executePushToApplianceWithKnownHosts(
 }
 
 // executeDownloadFromAppliance handles streaming download of a remote file from a BIG-IP or BIG-IQ appliance
-// via either iControl REST or SCP over SSH, with automatic seamless failover.
+// via either iControl REST or SCP over SSH, with automatic seamless fallback between transfer methods.
 func executeDownloadFromAppliance(
 	ctx context.Context,
 	host, remotePath, localDest, method, user string,
@@ -3597,7 +3626,7 @@ func executeDownloadFromApplianceWithKnownHosts(
 			bar.Abort("Primary download method failed")
 			bar = nil
 		}
-		fmt.Printf("\n[FAILOVER] "+format+"\n", args...)
+		fmt.Printf("\n[FALLBACK] "+format+"\n", args...)
 	}
 
 	savedPath, methodUsed, err := bigip.DownloadFileWithFailover(ctx, host, remotePath, localDest, opts, logFn, renderProgress)
