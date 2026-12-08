@@ -5,7 +5,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +17,8 @@ import (
 	"time"
 
 	"myf5-cli/pkg/cases"
+	"myf5-cli/pkg/client"
+	"myf5-cli/pkg/downloads"
 )
 
 func TestVersion(t *testing.T) {
@@ -440,4 +446,280 @@ func TestRunMain_DisarmsWatchdogWhenShutdownCompletesBeforeTimeout(t *testing.T)
 		t.Fatalf("expected watchdog to disarm when shutdown finishes before timeout, but forceExitFunc(%d) was called", code)
 	case <-timer.C:
 	}
+}
+
+func TestResolveApplianceCreds_TLSFlagsAndEnvVars(t *testing.T) {
+	isolateTestCredentials(t)
+
+	tmpDir := t.TempDir()
+	caBigIP := filepath.Join(tmpDir, "bigip-ca.pem")
+	caBigIQ := filepath.Join(tmpDir, "bigiq-ca.pem")
+	caFlag := filepath.Join(tmpDir, "flag-ca.pem")
+	for _, p := range []string{caBigIP, caBigIQ, caFlag} {
+		if err := os.WriteFile(p, []byte("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pinBigIP := strings.Repeat("a", 64)
+	pinBigIQ := strings.Repeat("b", 64)
+	pinFlag := "sha256:" + strings.Repeat("CC:", 31) + "CC"
+	wantPinFlag := strings.Repeat("c", 64)
+
+	t.Setenv("BIGIP_HOST", "10.0.0.1")
+	t.Setenv("BIGIP_CA_CERT", caBigIP)
+	t.Setenv("BIGIP_TLS_PIN", pinBigIP)
+	t.Setenv("BIGIQ_HOST", "10.0.0.2")
+	t.Setenv("BIGIQ_CA_CERT", caBigIQ)
+	t.Setenv("BIGIQ_TLS_PIN", pinBigIQ)
+
+	// 1. BIG-IP host picks up BIGIP_CA_CERT / BIGIP_TLS_PIN
+	ipCreds := resolveApplianceCreds("10.0.0.1", "BIG-IP", "", "", "", "", false)
+	if ipCreds.CACert != caBigIP || ipCreds.TLSPin != pinBigIP {
+		t.Errorf("expected BIGIP TLS env vars, got CACert=%q TLSPin=%q", ipCreds.CACert, ipCreds.TLSPin)
+	}
+
+	// 2. BIG-IQ host picks up BIGIQ_CA_CERT / BIGIQ_TLS_PIN
+	iqCreds := resolveApplianceCreds("10.0.0.2", "BIG-IQ", "", "", "", "", false)
+	if iqCreds.CACert != caBigIQ || iqCreds.TLSPin != pinBigIQ {
+		t.Errorf("expected BIGIQ TLS env vars, got CACert=%q TLSPin=%q", iqCreds.CACert, iqCreds.TLSPin)
+	}
+
+	// 3. Unrelated host does not inherit BIGIP_HOST / BIGIQ_HOST bound TLS vars
+	otherCreds := resolveApplianceCreds("10.0.0.99", "BIG-IP", "", "", "", "", false)
+	if otherCreds.CACert != "" || otherCreds.TLSPin != "" {
+		t.Errorf("expected empty TLS vars for unrelated host, got CACert=%q TLSPin=%q", otherCreds.CACert, otherCreds.TLSPin)
+	}
+
+	// 4. Explicit CLI flags override env vars and canonicalize pin
+	flagCreds := resolveApplianceCredsWithTLS("10.0.0.1", "BIG-IP", "", "", "", "", "", caFlag, pinFlag, false)
+	if flagCreds.CACert != caFlag || flagCreds.TLSPin != wantPinFlag {
+		t.Errorf("expected flag override CACert=%q TLSPin=%q, got CACert=%q TLSPin=%q", caFlag, wantPinFlag, flagCreds.CACert, flagCreds.TLSPin)
+	}
+
+	// 5. BIG-IQ target preference without host binding prefers BIGIQ_* over BIGIP_*
+	t.Setenv("BIGIP_HOST", "")
+	t.Setenv("BIGIQ_HOST", "")
+	iqPref := resolveApplianceCreds("10.0.0.50", "bigiq", "", "", "", "", false)
+	if iqPref.CACert != caBigIQ || iqPref.TLSPin != pinBigIQ {
+		t.Errorf("expected BIGIQ_* precedence for bigiq target, got CACert=%q TLSPin=%q", iqPref.CACert, iqPref.TLSPin)
+	}
+}
+
+func TestCLI_TLSFlagValidationAndSubcommands(t *testing.T) {
+	isolateTestCredentials(t)
+
+	tmpDir := t.TempDir()
+	localFile := filepath.Join(tmpDir, "upload.txt")
+	if err := os.WriteFile(localFile, []byte("payload"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missingCA := filepath.Join(tmpDir, "missing-ca.pem")
+
+	// Early validation errors (must exit 1 before any network activity)
+	invalidCmds := [][]string{
+		{"bigip", "ready", "10.1.1.4", "--tls-pin", "bad-pin"},
+		{"bigiq", "ready", "10.1.1.4", "--tls-pin="},
+		{"ready", "10.1.1.4", "--ca-cert", missingCA},
+		{"info", "10.1.1.4", "--ca-cert="},
+		{"serial", "10.1.1.4", "--tls-pin", "1234"},
+		{"qkview", "10.1.1.4", "--tls-pin=" + "zzzz"},
+		{"geoip", "10.1.1.4", "/var/tmp/geoip.zip", "--ca-cert", missingCA},
+		{"push", "10.1.1.4", localFile, "--tls-pin", "not-hex"},
+		{"push", "10.1.1.4", localFile, "--ca-cert=" + missingCA},
+		{"pull", "10.1.1.4", "/shared/images/a.iso", "--tls-pin="},
+		{"pull", "10.1.1.4", "/shared/images/a.iso", "--ca-cert", missingCA},
+		{"downloads", "get", "BIG-IP", "big-ip_v17.x", "17.5.1", "Base", "a.iso", "--push", "10.1.1.4", "--push-tls-pin", "bad"},
+		{"downloads", "get", "BIG-IP", "big-ip_v17.x", "17.5.1", "Base", "a.iso", "--push", "10.1.1.4", "--push-tls-pin="},
+		{"downloads", "get", "BIG-IP", "big-ip_v17.x", "17.5.1", "Base", "a.iso", "--push", "10.1.1.4", "--push-ca-cert", missingCA},
+		{"downloads", "get", "BIG-IP", "big-ip_v17.x", "17.5.1", "Base", "a.iso", "--push", "10.1.1.4", "--push-ca-cert="},
+	}
+
+	for _, argv := range invalidCmds {
+		code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), argv[0], argv[1:])
+		})
+		if !exited || code != 1 {
+			t.Errorf("command %v expected exit 1, got code=%d exited=%v", argv, code, exited)
+		}
+	}
+
+	// Offline net.Pipe TLS tests across appliance CLI subcommands
+	bigipMux := http.NewServeMux()
+	bigipMux.HandleFunc("/mgmt/tm/sys/ready", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"kind":"tm:sys:ready"}`))
+	})
+	bigipMux.HandleFunc("/mgmt/tm/sys/version", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"entries":{"https://localhost/mgmt/tm/sys/version/0":{"nestedStats":{"entries":{"Product":{"description":"BIG-IP"},"Version":{"description":"17.5.1"},"Build":{"description":"0.0.1"}}}}}}`))
+	})
+	bigipMux.HandleFunc("/mgmt/shared/identified-devices/config/device-info", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"chassisSerialNumber":"f5-cli-test-sn","registrationKey":"REG-12345","product":"BIG-IP","version":"17.5.1"}`))
+	})
+	bigipMux.HandleFunc("/mgmt/tm/sys/hardware", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"entries":{"https://localhost/mgmt/tm/sys/hardware/system-info":{"nestedStats":{"entries":{"chassisSerialNum":{"description":"f5-cli-test-sn"}}}}}}`))
+	})
+	bigipMux.HandleFunc("/mgmt/shared/file-transfer/uploads/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"localFilePath":"/var/config/rest/downloads/upload.txt"}`))
+	})
+	bigipMux.HandleFunc("/mgmt/tm/util/bash", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"command":"run"}`))
+	})
+	bigipMux.HandleFunc("/mgmt/cm/autodeploy/software-image-downloads/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-3/4")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("iso!"))
+	})
+
+	t.Setenv("BIGIP_USER", "admin")
+	t.Setenv("BIGIP_PASSWORD", "ValidPass123")
+
+	t.Run("self-signed appliance CLI flags (--tls-pin, --strict-tls)", func(t *testing.T) {
+		env := startPipeApplianceTLS(t, bigipMux, true, "cli-self.lab", nil)
+
+		// ready with valid --tls-pin passes
+		if code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), "ready", []string{env.Host, "--tls-pin", "sha256:" + env.LeafPinHex})
+		}); exited {
+			t.Fatalf("ready with valid --tls-pin exited with %d", code)
+		}
+
+		// ready with wrong --tls-pin= fails
+		if code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), "bigip", []string{"ready", env.Host, "--tls-pin=" + env.WrongPinHex})
+		}); !exited || code != 1 {
+			t.Fatalf("ready with wrong --tls-pin expected exit 1, got code=%d exited=%v", code, exited)
+		}
+
+		// ready with --strict-tls against self-signed fails
+		if code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), "bigip", []string{"ready", env.Host, "--strict-tls"})
+		}); !exited || code != 1 {
+			t.Fatalf("ready with --strict-tls expected exit 1, got code=%d exited=%v", code, exited)
+		}
+
+		// serial with --tls-pin= passes
+		if code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), "serial", []string{env.Host, "--tls-pin=" + env.LeafPinHex})
+		}); exited {
+			t.Fatalf("serial with --tls-pin= exited with %d", code)
+		}
+
+		// push with --tls-pin passes; with --strict-tls fails
+		if code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), "push", []string{env.Host, localFile, "--method", "icontrol", "--tls-pin", env.LeafPinHex})
+		}); exited {
+			t.Fatalf("push with --tls-pin exited with %d", code)
+		}
+		if code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), "push", []string{env.Host, localFile, "--method", "icontrol", "--strict-tls"})
+		}); !exited || code != 1 {
+			t.Fatalf("push with --strict-tls expected exit 1, got code=%d exited=%v", code, exited)
+		}
+	})
+
+	t.Run("CA-signed appliance CLI flags (--ca-cert, --strict-tls)", func(t *testing.T) {
+		env := startPipeApplianceTLS(t, bigipMux, false, "cli-ca.lab", nil)
+
+		if code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), "appliance", []string{"info", env.Host, "--ca-cert", env.CACertPath, "--strict-tls", "--json"})
+		}); exited {
+			t.Fatalf("appliance info with --ca-cert --strict-tls exited with %d", code)
+		}
+
+		pullDest := filepath.Join(tmpDir, "pulled.iso")
+		if code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), "pull", []string{env.Host, "/shared/images/test.iso", "-o", pullDest, "--method", "icontrol", "--ca-cert=" + env.CACertPath, "--strict-tls"})
+		}); exited {
+			t.Fatalf("pull with --ca-cert= --strict-tls exited with %d", code)
+		}
+		got, err := os.ReadFile(pullDest)
+		if err != nil || string(got) != "iso!" {
+			t.Fatalf("pull wrote %q (err=%v), want %q", string(got), err, "iso!")
+		}
+	})
+
+	t.Run("downloads get --push with --push-tls-pin and --push-strict-tls", func(t *testing.T) {
+		isoPayload := []byte("mock-bigip-iso-bytes")
+		sum := sha256.Sum256(isoPayload)
+		sumHex := hex.EncodeToString(sum[:])
+
+		dlMux := http.NewServeMux()
+		dlMux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "mock-dl-token",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			})
+		})
+		dlMux.HandleFunc(downloads.DownloadsPrefix+"/product/BIG-IP/big-ip_v17.x/17.5.1/english/Base/test.iso", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"downloadLinks":[{"href":"https://` + downloads.DefaultDownloadsFQDN + `/cdn/test.iso","region":"US"}],"hashes":[{"algorithm":"sha256","value":"` + sumHex + `"}]}}`))
+		})
+		dlMux.HandleFunc("/cdn/test.iso", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(isoPayload)
+		})
+
+		dlDialer := newInMemoryPipeTLSDialer(t, dlMux, downloads.DefaultDownloadsFQDN)
+		appEnv := startPipeApplianceTLS(t, bigipMux, true, "cli-dl-push.lab", dlDialer)
+
+		t.Setenv("F5_CLIENT_ID", "test-client")
+		t.Setenv("F5_CLIENT_SECRET", "test-secret")
+		t.Setenv("F5_AUTH_FQDN", "http://auth.test")
+
+		dlOut := filepath.Join(tmpDir, "dl-test.iso")
+		if code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), "downloads", []string{
+				"get", "BIG-IP", "big-ip_v17.x", "17.5.1", "Base", "test.iso",
+				"-o", dlOut,
+				"--push", appEnv.Host,
+				"--push-method", "icontrol",
+				"--push-tls-pin", appEnv.LeafPinHex,
+			})
+		}); exited {
+			t.Fatalf("downloads get --push --push-tls-pin exited with %d", code)
+		}
+
+		// --push-strict-tls without CA or pin must fail against self-signed appliance
+		if code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), "downloads", []string{
+				"get", "BIG-IP", "big-ip_v17.x", "17.5.1", "Base", "test.iso",
+				"-o", dlOut,
+				"--push", appEnv.Host,
+				"--push-method", "icontrol",
+				"--push-strict-tls",
+			})
+		}); !exited || code != 1 {
+			t.Fatalf("downloads get --push --push-strict-tls expected exit 1, got code=%d exited=%v", code, exited)
+		}
+
+		// --push-ca-cert with CA-signed appliance succeeds
+		caAppEnv := startPipeApplianceTLS(t, bigipMux, false, "cli-dl-ca.lab", dlDialer)
+		if code, exited := runWithExitCapture(func() {
+			executeSubcommand(context.Background(), "downloads", []string{
+				"get", "BIG-IP", "big-ip_v17.x", "17.5.1", "Base", "test.iso",
+				"-o", dlOut,
+				"--push", caAppEnv.Host,
+				"--push-method", "icontrol",
+				"--push-ca-cert=" + caAppEnv.CACertPath,
+				"--push-strict-tls",
+			})
+		}); exited {
+			t.Fatalf("downloads get --push --push-ca-cert exited with %d", code)
+		}
+		_ = client.GetGlobalProxy()
+	})
 }

@@ -34,6 +34,9 @@ jobs:
           - target_os: windows
             target_arch: amd64
             binary_name: myf5-windows-amd64.exe
+          - target_os: windows
+            target_arch: arm64
+            binary_name: myf5-windows-arm64.exe
 
     steps:
       - name: Checkout Code
@@ -113,5 +116,6 @@ jobs:
             release-binaries/myf5-linux-amd64
             release-binaries/myf5-linux-arm64
             release-binaries/myf5-windows-amd64.exe
+            release-binaries/myf5-windows-arm64.exe
             release-binaries/checksums.txt
             release-binaries/sbom.json

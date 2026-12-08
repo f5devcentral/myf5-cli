@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -247,4 +248,72 @@ func TestIsNoAnswer(t *testing.T) {
 			t.Errorf("%q should count as a decline", no)
 		}
 	}
+}
+
+func TestWizardDetectHAPeers_SelfSignedAndEnvTLS(t *testing.T) {
+	const haResp = `{"items":[
+		{"name":"bigip-a.lab","hostname":"bigip-a.lab","managementIp":"10.0.0.10","selfDevice":"true","failoverState":"active"},
+		{"name":"bigip-b.lab","hostname":"bigip-b.lab","managementIp":"10.0.0.11","selfDevice":"false","failoverState":"standby"}
+	]}`
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mgmt/tm/cm/device" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(haResp))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	t.Run("self-signed HTTPS succeeds by default, fails under MYF5_STRICT_APPLIANCE_TLS=1, and honors BIGIP_TLS_PIN", func(t *testing.T) {
+		env := startPipeApplianceTLS(t, handler, true, "wiz-ha-self.lab", nil)
+
+		group, err := wizardDetectHAPeers(context.Background(), env.Host, "admin", []byte("ValidPass123"))
+		if err != nil {
+			t.Fatalf("default wizardDetectHAPeers failed on self-signed HTTPS: %v", err)
+		}
+		if len(group.Peers()) != 1 {
+			t.Fatalf("expected 1 peer, got %d", len(group.Peers()))
+		}
+
+		// MYF5_STRICT_APPLIANCE_TLS=1 enforces strict TLS and rejects untrusted self-signed cert
+		t.Setenv("MYF5_STRICT_APPLIANCE_TLS", "1")
+		if _, err := wizardDetectHAPeers(context.Background(), env.Host, "admin", []byte("ValidPass123")); err == nil {
+			t.Fatal("expected wizardDetectHAPeers to fail under MYF5_STRICT_APPLIANCE_TLS=1 for self-signed cert")
+		}
+
+		// BIGIP_TLS_PIN succeeds even when MYF5_STRICT_APPLIANCE_TLS=1
+		t.Setenv("BIGIP_TLS_PIN", env.LeafPinHex)
+		groupPin, err := wizardDetectHAPeers(context.Background(), env.Host, "admin", []byte("ValidPass123"))
+		if err != nil {
+			t.Fatalf("wizardDetectHAPeers with BIGIP_TLS_PIN failed: %v", err)
+		}
+		if len(groupPin.Peers()) != 1 {
+			t.Fatalf("expected 1 peer with BIGIP_TLS_PIN, got %d", len(groupPin.Peers()))
+		}
+
+		// Wrong BIGIP_TLS_PIN fails
+		t.Setenv("BIGIP_TLS_PIN", env.WrongPinHex)
+		if _, err := wizardDetectHAPeers(context.Background(), env.Host, "admin", []byte("ValidPass123")); !errors.Is(err, bigip.ErrTLSPinMismatch) {
+			t.Fatalf("expected ErrTLSPinMismatch, got %v", err)
+		}
+	})
+
+	t.Run("BIGIP_CA_CERT passes with valid CA and fails with wrong CA", func(t *testing.T) {
+		env := startPipeApplianceTLS(t, handler, false, "wiz-ha-ca.lab", nil)
+
+		t.Setenv("BIGIP_CA_CERT", env.CACertPath)
+		group, err := wizardDetectHAPeers(context.Background(), env.Host, "admin", []byte("ValidPass123"))
+		if err != nil {
+			t.Fatalf("wizardDetectHAPeers with BIGIP_CA_CERT failed: %v", err)
+		}
+		if len(group.Peers()) != 1 {
+			t.Fatalf("expected 1 peer with BIGIP_CA_CERT, got %d", len(group.Peers()))
+		}
+
+		t.Setenv("BIGIP_CA_CERT", env.WrongCAPath)
+		if _, err := wizardDetectHAPeers(context.Background(), env.Host, "admin", []byte("ValidPass123")); err == nil {
+			t.Fatal("expected wizardDetectHAPeers with wrong BIGIP_CA_CERT to fail")
+		}
+	})
 }

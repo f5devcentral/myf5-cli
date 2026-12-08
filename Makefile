@@ -7,11 +7,11 @@ BINARY_NAME   := myf5
 CMD_PATH      := ./cmd/myf5
 DIST_DIR      := dist
 BIN_DIR       := bin
-VERSION       ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "1.0.0")
+VERSION       ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "1.2.0")
 LDFLAGS       := -s -w -X main.Version=$(VERSION)
 
 # Supported cross-compilation matrix
-PLATFORMS     := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
+PLATFORMS     := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
 
 .PHONY: all build test test-coverage fmt vet lint vulncheck fuzz sbom clean cross-compile run help
 
@@ -76,6 +76,7 @@ fuzz:
 	go test -fuzz=FuzzValidateHost -fuzztime=5s ./pkg/bigip
 	go test -fuzz=FuzzCleanSSHHost -fuzztime=5s ./pkg/bigip
 	go test -fuzz=FuzzInspectQKViewReader -fuzztime=5s ./pkg/bigip
+	go test -fuzz=FuzzNormalizeTLSPin -fuzztime=5s ./pkg/bigip
 	go test -fuzz=FuzzParseUploadResponse -fuzztime=5s ./pkg/ihealth
 	go test -fuzz=FuzzCheckNoCLISecrets -fuzztime=5s ./pkg/auth
 

@@ -50,7 +50,7 @@ Credentials must be supplied exclusively through secure channels:
    - Supports key-value pairs or multi-account `[profile]` INI blocks.
 2. **Environment Variables (Recommended for CI/CD & Automation):**
    - Cloud APIs: `F5_CLIENT_ID`, `F5_CLIENT_SECRET`, `F5_API_KEY`, `IHEALTH_CLIENT_ID`, `IHEALTH_CLIENT_SECRET`
-   - BIG-IP & BIG-IQ: `BIGIP_PASSWORD`, `BIGIQ_PASSWORD`, `BIGIP_USER`, `BIGIQ_USER`
+   - BIG-IP & BIG-IQ: `BIGIP_PASSWORD`, `BIGIQ_PASSWORD`, `BIGIP_USER`, `BIGIQ_USER`, `BIGIP_CA_CERT`, `BIGIQ_CA_CERT`, `BIGIP_TLS_PIN`, `BIGIQ_TLS_PIN`, `MYF5_STRICT_APPLIANCE_TLS`
    - F5OS (rSeries & VELOS): `F5OS_PASSWORD`, `F5OS_USER`, `F5OS_PORT`, `F5OS_SSH_PORT`, `F5OS_KEY`, `F5OS_KNOWN_HOSTS`, `F5OS_CA_CERT`, `F5OS_TLS_PIN`, `F5OS_CERT`, `F5OS_CERT_KEY`
 3. **SSH Key Identities & SSH Agent:**
    - Pre-authorized identity files (`-i / --identity ~/.ssh/id_ed25519`) or `SSH_AUTH_SOCK` agent forwarding. Passphrases are never prompted on the command line.
@@ -69,7 +69,7 @@ Credentials must be supplied exclusively through secure channels:
 - **TLS Transport Standard & Post-Quantum Cryptography (PQC):** All outbound HTTPS connections enforce TLS 1.2 minimum with modern AEAD cipher suites (`ECDHE-ECDSA-AES128-GCM-SHA256`, `ECDHE-RSA-AES128-GCM-SHA256`, `ECDHE-ECDSA-AES256-GCM-SHA384`, `ECDHE-RSA-AES256-GCM-SHA384`, `CHACHA20-POLY1305`) and post-quantum hybrid key exchange (`X25519MLKEM768`), along with socket-level `ResponseHeaderTimeout` and `ExpectContinueTimeout`. Custom corporate or lab CA certificates are loaded via `MYF5_CA_BUNDLE` or `SSL_CERT_FILE`.
 - **Appliance TLS & SSH Defaults:**
   - **F5OS Systems (`myf5 f5os`):** Enforces **strict TLS verification by default** with support for `--tls-pin <sha256>`, `--ca-cert <path>`, and mTLS (`--cert`/`--cert-key`). Insecure TLS requires explicit `--insecure` opt-in. Enforces **strict SSH `known_hosts` verification by default** (`--known-hosts`, `F5OS_KNOWN_HOSTS`, `MYF5_SSH_KNOWN_HOSTS`, `~/.ssh/known_hosts`).
-  - **BIG-IP & BIG-IQ Appliances:** Defaults to `SkipTLSVerify: true` for self-signed management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is explicitly configured (even when mTLS is enabled).
+  - **BIG-IP & BIG-IQ Appliances:** Remain backward-compatible with self-signed management certificates (`SkipTLSVerify: true`) by default unless opt-in zero-trust TLS is configured via `--tls-pin <sha256>` (constant-time SHA-256 leaf certificate pinning; or `BIGIP_TLS_PIN` / `BIGIQ_TLS_PIN`), `--ca-cert <path>` (custom PEM CA bundle; or `BIGIP_CA_CERT` / `BIGIQ_CA_CERT`), `--strict-tls`, or `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) (including `--push-tls-pin`, `--push-ca-cert`, and `--push-strict-tls` on `downloads get --push`). When `--ha-peers` or HA peer detection is enabled, peer connections inherit the same strict TLS, custom CA, and TLS pinning settings.
 - **Diagnostic Masking:** The `doctor` command and all diagnostic logs automatically mask sensitive token IDs and client secrets.
 
 ---

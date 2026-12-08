@@ -271,7 +271,7 @@ func probeGetJSON(ctx context.Context, rawURL, token, label string, accept ...st
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", acceptHeader)
-	req.Header.Set("User-Agent", "myf5-cli-go/1.0.0 (doctor)")
+	req.Header.Set("User-Agent", client.DefaultUserAgent+" (doctor)")
 
 	httpClient := client.NewSecureHTTPClient(25 * time.Second)
 	resp, err := httpClient.Do(req)

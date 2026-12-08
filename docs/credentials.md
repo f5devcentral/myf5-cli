@@ -227,7 +227,7 @@ When managing BIG-IP TMOS or BIG-IQ appliances via `myf5 bigip`, `myf5 bigiq`, `
   - **Interactive Masked Terminal Prompt**:
     If no password environment variable is set and an interactive terminal (TTY) is detected, `myf5` securely prompts for the appliance password with terminal echo suppressed via `golang.org/x/term`:
     ```
-    Enter BIG-IP password for admin@10.1.1.4: 
+    Enter BIG-IP password for admin@192.0.2.10: 
     ```
     In non-interactive environments (cron, headless CI/CD), if the password is not provided via environment variables or SSH keys, `myf5` halts execution with exit code `1` rather than hanging.
   - **F5 K2873 Character Policy & Shell Quoting**:
@@ -251,7 +251,7 @@ When managing BIG-IP TMOS or BIG-IQ appliances via `myf5 bigip`, `myf5 bigiq`, `
 
 - **TLS Verification, PQC Hybrid Suites & Custom Root CA Bundles**:
   - **Cloud APIs**: Always enforce TLS 1.2–1.3 (`pkg/client.SecureTLSConfig` with PQC hybrid `X25519MLKEM768` and 256-bit AEAD cipher suites).
-  - **Appliance iControl REST**: Defaults to `SkipTLSVerify: true` for self-signed management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is set (even when mTLS `--cert` / `--cert-key` is used).
+  - **Appliance iControl REST**: Remains backward-compatible with self-signed management certificates (`SkipTLSVerify: true`) by default unless opt-in zero-trust TLS is enabled via `--tls-pin <sha256>` (constant-time SHA-256 leaf cert pinning; or `BIGIP_TLS_PIN` / `BIGIQ_TLS_PIN`), `--ca-cert <path>` (custom PEM CA bundle; or `BIGIP_CA_CERT` / `BIGIQ_CA_CERT`), `--strict-tls`, or `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) (or `--push-tls-pin`, `--push-ca-cert`, `--push-strict-tls` on `downloads get --push`). When `--ha-peers` or HA peer detection is used, peer connections inherit the same strict TLS, custom CA, and TLS pinning settings.
   - **Custom Root CA Bundle (`MYF5_CA_BUNDLE` / `SSL_CERT_FILE`)**: Loads a custom PEM root CA bundle (e.g., corporate TLS inspection CA or private lab CA) into `SecureTLSConfig` across macOS, Linux, and Windows.
 
 > [!IMPORTANT]

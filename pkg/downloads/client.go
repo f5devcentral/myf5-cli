@@ -304,7 +304,7 @@ func (c *Client) doGetWithFallback(ctx context.Context, path string) ([]byte, er
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+	req.Header.Set("User-Agent", client.DefaultUserAgent)
 
 	httpClient := c.httpClient()
 	var primaryErr error
@@ -394,7 +394,7 @@ func (c *Client) doLegacyFallback(ctx context.Context, path string) ([]byte, err
 		}
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", "myf5-cli-go/1.0.0 (Legacy Fallback)")
+		req.Header.Set("User-Agent", client.DefaultUserAgent+" (Legacy Fallback)")
 
 		resp, err := httpClient.Do(req)
 		if err != nil {

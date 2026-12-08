@@ -144,7 +144,7 @@ func AuthenticateWithSecretBytes(ctx context.Context, httpClient *http.Client, a
 
 	req.Header.Set("Authorization", "Basic "+authHeader)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+	req.Header.Set("User-Agent", client.DefaultUserAgent)
 
 	if httpClient == nil {
 		httpClient = client.NewSecureHTTPClient(15 * time.Second)

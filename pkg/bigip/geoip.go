@@ -35,6 +35,9 @@ type GeoIPOptions struct {
 	SSHPassphraseBytes    []byte         // Mutable SSH passphrase bytes for memory scrubbing
 	KnownHostsPath        string         // Optional OpenSSH known_hosts path for strict SSH host-key verification
 	InsecureIgnoreHostKey bool           // Explicitly bypass SSH host-key verification
+	StrictTLS             bool           // Enforce strict TLS verification (disable self-signed skip)
+	CACertPath            string         // Optional custom PEM CA bundle path for REST TLS verification
+	TLSPinSHA256          string         // Optional exact leaf cert SHA-256 fingerprint for REST TLS pinning
 	ClientCertPath        string         // mTLS client certificate path
 	ClientKeyPath         string         // mTLS client private key path
 	Timeout               time.Duration  // Execution timeout (default: 3 minutes)
@@ -460,7 +463,9 @@ func applyGeoIPREST(ctx context.Context, host, scriptB64 string, opts GeoIPOptio
 		Password:       opts.Password,
 		PasswordBytes:  pwCopy,
 		TargetType:     opts.TargetType,
-		SkipTLSVerify:  true,
+		SkipTLSVerify:  !opts.StrictTLS,
+		CACertPath:     opts.CACertPath,
+		TLSPinSHA256:   opts.TLSPinSHA256,
 		ClientCertPath: opts.ClientCertPath,
 		ClientKeyPath:  opts.ClientKeyPath,
 		Timeout:        opts.Timeout,

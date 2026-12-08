@@ -42,6 +42,9 @@ type TransferOptions struct {
 	KnownHostsPath        string         // Optional OpenSSH known_hosts path for strict SSH host-key verification
 	InsecureIgnoreHostKey bool           // Explicitly bypass SSH host-key verification
 	DestDir               string         // Remote destination directory for upload (default: "/shared/images")
+	StrictTLS             bool           // Enforce strict TLS verification (disable self-signed skip)
+	CACertPath            string         // Optional custom PEM CA bundle path for REST TLS verification
+	TLSPinSHA256          string         // Optional exact leaf cert SHA-256 fingerprint for REST TLS pinning
 	ClientCertPath        string         // Path to TLS client certificate file (PEM) for mTLS
 	ClientKeyPath         string         // Path to TLS client certificate private key file (PEM)
 	Timeout               time.Duration  // Connection timeout
@@ -248,7 +251,7 @@ func DownloadFileWithFailover(
 	}
 }
 
-func newClientFromOptions(host string, opts TransferOptions, defaultPort int) *Client {
+func newFailoverClient(host string, opts TransferOptions, defaultPort int) (*Client, error) {
 	port := opts.Port
 	if port <= 0 {
 		port = defaultPort
@@ -269,19 +272,37 @@ func newClientFromOptions(host string, opts TransferOptions, defaultPort int) *C
 		Password:       opts.Password,
 		PasswordBytes:  pwBytes,
 		TargetType:     opts.TargetType,
-		SkipTLSVerify:  true,
+		SkipTLSVerify:  !opts.StrictTLS,
+		CACertPath:     opts.CACertPath,
+		TLSPinSHA256:   opts.TLSPinSHA256,
 		ClientCertPath: opts.ClientCertPath,
 		ClientKeyPath:  opts.ClientKeyPath,
 		Timeout:        opts.Timeout,
 		HTTPClient:     opts.HTTPClient,
 	})
+	if err != nil {
+		if len(pwBytes) > 0 {
+			auth.ZeroBytes(pwBytes)
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+func newClientFromOptions(host string, opts TransferOptions, defaultPort int) *Client {
+	c, err := newFailoverClient(host, opts, defaultPort)
 	if err == nil {
 		return c
 	}
-	if len(pwBytes) > 0 {
-		auth.ZeroBytes(pwBytes)
+	port := opts.Port
+	if port <= 0 {
+		port = defaultPort
 	}
-	c = NewClient(host, port, user, opts.Password)
+	user := opts.Username
+	if user == "" {
+		user = "admin"
+	}
+	c = NewClientWithTLS(host, port, user, opts.Password, !opts.StrictTLS && strings.TrimSpace(opts.CACertPath) == "" && strings.TrimSpace(opts.TLSPinSHA256) == "")
 	c.TargetType = normalizeTargetType(opts.TargetType)
 	if opts.HTTPClient != nil {
 		c.HTTPClient = opts.HTTPClient
@@ -297,7 +318,10 @@ func pushViaIControl(
 	opts TransferOptions,
 	progressCb func(transferred, total int64),
 ) (string, error) {
-	client := newClientFromOptions(host, opts, 443)
+	client, err := newFailoverClient(host, opts, 443)
+	if err != nil {
+		return "", err
+	}
 	defer client.Zero()
 
 	cleanDest := path.Clean(destDir)
@@ -393,7 +417,10 @@ func downloadViaIControl(
 	opts TransferOptions,
 	progressCb func(transferred, total int64),
 ) (string, error) {
-	client := newClientFromOptions(host, opts, 443)
+	client, err := newFailoverClient(host, opts, 443)
+	if err != nil {
+		return "", err
+	}
 	defer client.Zero()
 
 	cleanLocal := filepath.Clean(localDest)
@@ -441,7 +468,10 @@ func GenerateQKViewWithFailover(
 
 	switch method {
 	case MethodIControl:
-		client := newClientFromOptions(host, opts, 443)
+		client, err := newFailoverClient(host, opts, 443)
+		if err != nil {
+			return "", MethodIControl, fmt.Errorf("iControl REST QKView generation failed: %w", err)
+		}
 		defer client.Zero()
 		filename, err := client.GenerateQKViewWithStatus(ctx, requestedFilename, complete, statusCb)
 		if err != nil {
@@ -465,9 +495,12 @@ func GenerateQKViewWithFailover(
 		tryRestFirst := opts.IdentityFile == "" && hasRestAuth && !isBigIQTarget(opts.TargetType)
 
 		if tryRestFirst {
-			client := newClientFromOptions(host, opts, 443)
-			filename, restErr := client.GenerateQKViewWithStatus(ctx, requestedFilename, complete, statusCb)
-			client.Zero()
+			client, restErr := newFailoverClient(host, opts, 443)
+			var filename string
+			if restErr == nil {
+				filename, restErr = client.GenerateQKViewWithStatus(ctx, requestedFilename, complete, statusCb)
+				client.Zero()
+			}
 			if restErr == nil {
 				return filename, MethodIControl, nil
 			}
@@ -504,9 +537,12 @@ func GenerateQKViewWithFailover(
 			logFn("SSH QKView generation failed (%v). Automatically falling back to iControl REST...", sshErr)
 		}
 
-		client := newClientFromOptions(host, opts, 443)
+		client, restErr := newFailoverClient(host, opts, 443)
+		if restErr != nil {
+			return "", MethodAuto, fmt.Errorf("both QKView generation methods failed:\n  1. SSH error: %v\n  2. iControl REST error: %v", sshErr, restErr)
+		}
 		defer client.Zero()
-		filename, restErr := client.GenerateQKViewWithStatus(ctx, requestedFilename, complete, statusCb)
+		filename, restErr = client.GenerateQKViewWithStatus(ctx, requestedFilename, complete, statusCb)
 		if restErr == nil {
 			return filename, MethodIControl, nil
 		}
@@ -526,16 +562,25 @@ func DeleteQKViewWithFailover(ctx context.Context, host, remoteFilename string, 
 	}
 	hasRestAuth := opts.Password != "" || len(opts.PasswordBytes) > 0 || opts.ClientCertPath != "" || os.Getenv("BIGIP_PASSWORD") != "" || os.Getenv("BIGIQ_PASSWORD") != ""
 	if method == MethodIControl {
-		client := newClientFromOptions(host, opts, 443)
+		client, err := newFailoverClient(host, opts, 443)
+		if err != nil {
+			return err
+		}
 		defer client.Zero()
 		return client.DeleteQKView(ctx, remoteFilename)
 	}
 	if method == MethodAuto && !isBigIQTarget(opts.TargetType) && opts.IdentityFile == "" && hasRestAuth {
-		client := newClientFromOptions(host, opts, 443)
-		defer client.Zero()
-		if err := client.DeleteQKView(ctx, remoteFilename); err == nil {
-			return nil
-		} else if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+		client, err := newFailoverClient(host, opts, 443)
+		if err == nil {
+			err = client.DeleteQKView(ctx, remoteFilename)
+			client.Zero()
+			if err == nil {
+				return nil
+			}
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return err
+			}
+		} else if opts.StrictTLS || strings.TrimSpace(opts.CACertPath) != "" || strings.TrimSpace(opts.TLSPinSHA256) != "" {
 			return err
 		}
 	}

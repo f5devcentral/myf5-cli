@@ -2,6 +2,7 @@ package bigip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -354,4 +355,103 @@ func TestFailoverBranches(t *testing.T) {
 	if len(optsToZero.PasswordBytes) != 0 || len(optsToZero.SSHPassphraseBytes) != 0 {
 		t.Errorf("expected PasswordBytes and SSHPassphraseBytes to be zeroed")
 	}
+}
+
+func TestTransferOptions_TLSForwarding(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/mgmt/shared/file-transfer/uploads/") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"localFilePath":"/var/config/rest/downloads/test.txt"}`))
+			return
+		}
+		if r.URL.Path == "/mgmt/tm/util/bash" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"command":"run"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	localFile := filepath.Join(t.TempDir(), "test.txt")
+	if err := os.WriteFile(localFile, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("self-signed succeeds by default, fails under StrictTLS, passes with pin", func(t *testing.T) {
+		env := startInMemoryPipeTLSServer(t, handler, true, "bigip-transfer-self.lab")
+
+		// Default (StrictTLS: false) succeeds against self-signed HTTPS
+		_, method, err := PushFileWithFailover(context.Background(), env.Host, localFile, TransferOptions{
+			Method:   MethodIControl,
+			Username: "admin",
+			Password: "ValidPass123",
+			Timeout:  5 * time.Second,
+		}, nil, nil)
+		if err != nil || method != MethodIControl {
+			t.Fatalf("default PushFileWithFailover failed: method=%v err=%v", method, err)
+		}
+
+		// StrictTLS: true rejects untrusted self-signed cert
+		_, _, err = PushFileWithFailover(context.Background(), env.Host, localFile, TransferOptions{
+			Method:    MethodIControl,
+			Username:  "admin",
+			Password:  "ValidPass123",
+			StrictTLS: true,
+			Timeout:   5 * time.Second,
+		}, nil, nil)
+		if err == nil {
+			t.Fatal("expected StrictTLS=true to reject self-signed cert")
+		}
+
+		// Valid TLSPinSHA256 succeeds
+		_, _, err = PushFileWithFailover(context.Background(), env.Host, localFile, TransferOptions{
+			Method:       MethodIControl,
+			Username:     "admin",
+			Password:     "ValidPass123",
+			TLSPinSHA256: env.LeafPinHex,
+			Timeout:      5 * time.Second,
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("PushFileWithFailover with valid TLSPinSHA256 failed: %v", err)
+		}
+
+		// Wrong TLSPinSHA256 fails with ErrTLSPinMismatch
+		_, _, err = PushFileWithFailover(context.Background(), env.Host, localFile, TransferOptions{
+			Method:       MethodIControl,
+			Username:     "admin",
+			Password:     "ValidPass123",
+			TLSPinSHA256: env.WrongPinHex,
+			Timeout:      5 * time.Second,
+		}, nil, nil)
+		if !errors.Is(err, ErrTLSPinMismatch) {
+			t.Fatalf("expected ErrTLSPinMismatch, got %v", err)
+		}
+	})
+
+	t.Run("CACertPath passes with valid CA and fails with wrong CA", func(t *testing.T) {
+		env := startInMemoryPipeTLSServer(t, handler, false, "bigip-transfer-ca.lab")
+
+		_, _, err := PushFileWithFailover(context.Background(), env.Host, localFile, TransferOptions{
+			Method:     MethodIControl,
+			Username:   "admin",
+			Password:   "ValidPass123",
+			StrictTLS:  true,
+			CACertPath: env.CACertPath,
+			Timeout:    5 * time.Second,
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("PushFileWithFailover with valid CACertPath failed: %v", err)
+		}
+
+		_, _, err = PushFileWithFailover(context.Background(), env.Host, localFile, TransferOptions{
+			Method:     MethodIControl,
+			Username:   "admin",
+			Password:   "ValidPass123",
+			CACertPath: env.WrongCAPath,
+			Timeout:    5 * time.Second,
+		}, nil, nil)
+		if err == nil {
+			t.Fatal("expected PushFileWithFailover with wrong CACertPath to fail")
+		}
+	})
 }

@@ -22,6 +22,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"myf5-cli/pkg/auth"
+	"myf5-cli/pkg/client"
 )
 
 // TransferMethod selects the transport protocol for F5OS file operations.
@@ -400,7 +401,7 @@ func (c *Client) UploadFile(ctx context.Context, localPath, destDir, role string
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/yang-data+json, application/json, */*")
-	req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+	req.Header.Set("User-Agent", client.DefaultUserAgent)
 	req.Header.Set("file-upload-id", uploadID)
 	if tok != "" {
 		req.Header.Set("X-Auth-Token", tok)

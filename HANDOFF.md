@@ -14,6 +14,7 @@ State of the repository on `main`.
 | **#40** | Auto HA peer detection; removed misleading "auto failover" naming; secret-redaction hardening |
 | **#42** | `doctor` OAuth + live API diagnostics, plain-language errors, `--explain` |
 | **#43** | Support case wizard detects HA peers in Step 1, included by default |
+| **#47** | Resolved #41, #44, #45, plus doctor ?k= transport-error scrubbing |
 
 ### "Auto failover" was never HA failover
 
@@ -54,6 +55,12 @@ Security properties to preserve: all probes are `GET`s or token requests; respon
 - **`doctor` `?k=` transport-error leak (Resolved)**: `probeGetJSON` (`cmd/myf5/doctor_api.go`) now scrubs URL query parameters, userinfo, `?k=`/`&k=` parameters, and bearer tokens via `scrubProbeError`/`sanitizeURLForError` before formatting transport or URL errors.
 - **#44 (Resolved — `runMain` shutdown watchdog)**: `runMain` (`cmd/myf5/main.go`) closes `done := make(chan struct{})` before `defer stop()` cancels `ctx` on normal return, disarming the 10-second `os.Exit(130)` watchdog while preserving production forced-exit behavior when a cancelled shutdown hangs past `shutdownWatchdogTimeout`. Deterministic unit tests in `cmd/myf5/main_test.go` cover normal return, hung shutdown (`forceExitFunc(130)`), and pre-timeout shutdown completion.
 
+## `v1.2.0` Pre-Release Hardening
+
+- **HA Peer Self-Signed HTTPS Detection Regression Fixed**: Fixed self-signed certificate handling in `detectHATargets` (`cmd/myf5/ha.go`) and `wizardDetectHAPeers` (`cmd/myf5/wizard.go`).
+- **Opt-In Zero-Trust TLS Pinning & Custom CA**: Added `--tls-pin`, `--ca-cert`, `--strict-tls`, `--push-tls-pin`, `--push-ca-cert`, `--push-strict-tls`, and corresponding environment variables (`BIGIP_TLS_PIN`, `BIGIQ_TLS_PIN`, `BIGIP_CA_CERT`, `BIGIQ_CA_CERT`). Implemented `NormalizeTLSPin` with constant-time leaf certificate comparison (`subtle.ConstantTimeCompare` resulting in `ErrTLSPinMismatch`) while preserving backward-compatible default self-signed appliance behavior.
+- **Cross-Platform Release Parity (`windows/arm64`)**: Added `windows/arm64` (`myf5-windows-arm64.exe`) release targets in `.github/workflows/release.yml` and `Makefile`, and centralized `pkg/client.Version = "1.2.0"` and `pkg/client.DefaultUserAgent = "myf5-cli-go/1.2.0"`.
+
 ## Open investigation
 
 **#41 — `downloads browse` returns a gateway 404 (fixed on `main`).**
@@ -70,6 +77,7 @@ Security properties to preserve: all probes are `GET`s or token requests; respon
 | **41** | `downloads browse` gateway 404 — primary errors surfaced, `404` terminal | Fixed on `main` (primary `404` terminal, primary `403` + fallback errors both surfaced; live `./bin/myf5 downloads families` confirmed `HTTP 200` from `api.software.downloads.f5.com`) |
 | **44** | `runMain` shutdown watchdog disarmed on normal return | Fixed on `main` |
 | **45** | All `cmd/myf5` tests isolated & offline via in-memory mock dialers | Fixed on `main` |
+| **47** | Resolved #41, #44, #45, plus doctor ?k= transport-error scrubbing | Shipped (#47) |
 
 ## Repo conventions worth knowing
 

@@ -101,7 +101,7 @@ myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 "Virtual Edition" BIGIP-17.1.1-0.0
 # Download and push directly to BIG-IP or BIG-IQ appliance
 myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 "Base Software & ISO Releases" BIGIP-17.1.1-0.0.6.iso \
     -o /var/tmp/BIGIP-17.1.1.iso \
-    --push 10.1.1.4 \
+    --push 192.0.2.10 \
     --push-target bigip \
     --push-method icontrol \
     --push-dest /shared/images \
@@ -119,6 +119,9 @@ myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 "Base Software & ISO Releases" BIG
 - `--push-port <port>`: Appliance HTTPS or SSH port (default: 443 for iControl REST, 22 for SCP).
 - `--push-key <key>`: Path to SSH private key for SCP transfer authentication (encrypted keys supported via `SSH_AUTH_SOCK`).
 - `--push-known-hosts <path>`: Path to OpenSSH `known_hosts` file for host-key verification before sending credentials.
+- `--push-ca-cert <path>`: PEM CA certificate bundle for pushed appliance HTTPS verification (or `BIGIP_CA_CERT` / `BIGIQ_CA_CERT`).
+- `--push-tls-pin <sha256>`: Exact leaf certificate SHA-256 fingerprint for pushed appliance HTTPS verification (or `BIGIP_TLS_PIN` / `BIGIQ_TLS_PIN`).
+- `--push-strict-tls`: Enforce strict TLS verification when pushing to appliance (disables default self-signed skip; or `MYF5_STRICT_APPLIANCE_TLS=1`).
 - `--push-cert <path>` / `--push-cert-key <path>`: TLS client certificate and private key for mTLS.
 - `--apply-geoip` / `--keep-extracted`: Automatically unpack and apply GeoIP RPMs on BIG-IP after upload.
 
@@ -248,80 +251,80 @@ myf5 ihealth upload /path/to/appliance.qkview "01234567" "Initial triage bundle"
 
 ## 4. `myf5 bigip`
 
-Automate BIG-IP TMOS appliances over iControl REST or native Go SCP over SSH. Supports direct IP addressing, custom ports, and cloud/UDF external access proxies. Top-level commands (`myf5 ready`, `myf5 info`, `myf5 serial`, `myf5 qkview`, `myf5 push`, `myf5 pull`, `myf5 geoip`) provide direct shortcuts.
+Automate BIG-IP TMOS appliances over iControl REST or native Go SCP over SSH. Supports direct IP addressing, custom ports, and cloud/UDF external access proxies. Top-level commands (`myf5 ready`, `myf5 info`, `myf5 serial`, `myf5 qkview`, `myf5 push`, `myf5 pull`, `myf5 geoip`) provide direct shortcuts and accept the same appliance flags (`--ca-cert`, `--tls-pin`, `--strict-tls`, `--cert`, `--cert-key`, `--known-hosts`, etc.).
 
 ### Actions
 
-#### `ready <host> [--user <user>] [--port <port>] [--cert <cert>] [--cert-key <key>]`
+#### `ready <host> [--user <user>] [--port <port>] [--ca-cert <path>] [--tls-pin <sha256>] [--strict-tls] [--cert <cert>] [--cert-key <key>]`
 Verifies management plane availability against `/mgmt/tm/sys/ready` (with fallback to `/mgmt/shared/echo`). Exits `0` when `READY` and `1` when `NOT READY` or on error.
 ```bash
 # Direct appliance IP
-myf5 bigip ready 10.1.1.4
+myf5 bigip ready 192.0.2.10
 
 # Via UDF or Cloud External Access Proxy
 myf5 bigip ready https://00000000-0000-0000-0000-000000000000.access.udf.f5.com/
 ```
 
-#### `info <host | file.qkview> [--json] [--method auto|icontrol|ssh] [--known-hosts <path>]`
+#### `info <host | file.qkview> [--json] [--method auto|icontrol|ssh] [--known-hosts <path>] [--ca-cert <path>] [--tls-pin <sha256>] [--strict-tls]`
 Inspects a live BIG-IP appliance (with automatic REST-to-SSH fallback) or local `.qkview` archive (`pkg/bigip.InspectQKView`) to extract TMOS version, build, chassis/platform model, base registration key, and chassis serial number.
 ```bash
 # Query live appliance
-myf5 bigip info 10.1.1.4 --user admin --json
+myf5 bigip info 192.0.2.10 --user admin --json
 
 # Query offline QKView diagnostic archive
 myf5 bigip info /path/to/diagnostic.qkview --json
 ```
 
-#### `serial <host | file.qkview> [--json] [--method auto|icontrol|ssh] [--known-hosts <path>]`
+#### `serial <host | file.qkview> [--json] [--method auto|icontrol|ssh] [--known-hosts <path>] [--ca-cert <path>] [--tls-pin <sha256>] [--strict-tls]`
 Quickly extracts and prints the hardware chassis serial number (or registration key fallback) from a live appliance or offline `.qkview`.
 ```bash
-myf5 bigip serial 10.1.1.4 --json
+myf5 bigip serial 192.0.2.10 --json
 myf5 bigip serial /path/to/diagnostic.qkview
 ```
 
-#### `qkview <host> [--ha-peers] [--dest <path>] [--keep-remote] [--method auto|icontrol|scp] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>]`
+#### `qkview <host> [--ha-peers] [--dest <path>] [--keep-remote] [--method auto|icontrol|scp] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--ca-cert <path>] [--tls-pin <sha256>] [--strict-tls]`
 Generates a complete, non-truncating (`-s0`) diagnostic QKView archive on the BIG-IP appliance via `/mgmt/tm/util/qkview` or `/mgmt/cm/autodeploy/qkview` with live spinner status updates, then downloads it directly to local disk (falling back to verified native Go SCP if autodeploy download is unavailable) and cleans up the remote temporary file unless `--keep-remote` is specified.
 
 With `--ha-peers`, a QKView is collected from **every member** of the device group, which is what F5 Support generally needs for an HA pair: one bundle per node, captured together. Per-device filenames are forced when fanning out, so a shared `--dest` filename cannot have one node overwrite another's bundle.
 ```bash
-myf5 bigip qkview 10.1.1.4 --user admin --known-hosts ~/.ssh/known_hosts
+myf5 bigip qkview 192.0.2.10 --user admin --known-hosts ~/.ssh/known_hosts
 
 # Collect one QKView per HA group member
-myf5 bigip qkview 10.1.1.4 --user admin --ha-peers
+myf5 bigip qkview 192.0.2.10 --user admin --ha-peers
 ```
 
-#### `push <host> <file> [--ha-peers] [--method auto|icontrol|scp] [--dest <path>] [--apply-geoip] [--keep-extracted] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--cert <cert>] [--cert-key <key>] [--json]`
+#### `push <host> <file> [--ha-peers] [--method auto|icontrol|scp] [--dest <path>] [--apply-geoip] [--keep-extracted] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--ca-cert <path>] [--tls-pin <sha256>] [--strict-tls] [--cert <cert>] [--cert-key <key>] [--json]`
 Pushes a local software image, engineering hotfix, or GeoDB archive to the BIG-IP appliance with automatic seamless fallback between iControl REST (`512 KiB` `DefaultUploadChunkSize` `Content-Range` chunks to `/mgmt/shared/file-transfer/uploads/<filename>` followed by `/mgmt/tm/util/bash` promotion) and verified `64 KiB` SCP.
 
 With `--ha-peers`, the image is staged on **every member** of the device group so both nodes hold it before any operator-run upgrade. No upgrade and no failover is performed.
 ```bash
 # Push ISO to /shared/images with automatic transport fallback (default)
-myf5 bigip push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --dest /shared/images --json
+myf5 bigip push 192.0.2.10 /var/tmp/BIGIP-17.1.1.iso --dest /shared/images --json
 
 # Stage the same image on every HA group member
-myf5 bigip push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --ha-peers
+myf5 bigip push 192.0.2.10 /var/tmp/BIGIP-17.1.1.iso --ha-peers
 
 # Push hotfix explicitly via native Go SCP with known_hosts verification
-myf5 bigip push 10.1.1.4 /var/tmp/Hotfix-BIGIP-17.1.1.1.0.0.2-ENG.iso --method scp -i ~/.ssh/f5_key --known-hosts ~/.ssh/known_hosts
+myf5 bigip push 192.0.2.10 /var/tmp/Hotfix-BIGIP-17.1.1.1.0.0.2-ENG.iso --method scp -i ~/.ssh/f5_key --known-hosts ~/.ssh/known_hosts
 
 # Push GeoDB update archive and immediately extract & activate in TMM
-myf5 bigip push 10.1.1.4 /var/tmp/ip-geolocation-default.zip --apply-geoip --json
+myf5 bigip push 192.0.2.10 /var/tmp/ip-geolocation-default.zip --apply-geoip --json
 ```
 
-#### `geoip <host> <zip-path> [--keep-extracted] [--method auto|icontrol|scp] [--known-hosts <path>] [--json]`
+#### `geoip <host> <zip-path> [--keep-extracted] [--method auto|icontrol|scp] [--known-hosts <path>] [--ca-cert <path>] [--tls-pin <sha256>] [--strict-tls] [--json]`
 **BIG-IP only.** Stages the GeoIP `.zip` archive to `/var/tmp`, unpacks via `unzip -q -o` (or `tar -xzf`), installs Digital Envoy RPMs with `/usr/local/bin/geoip_update_data -f`, reloads via `tmsh load sys geoip`, and verifies with `geoip_lookup 8.8.8.8` (per K11176). Rejected on BIG-IQ and F5OS because neither hosts TMM GeoIP tables.
 ```bash
-myf5 bigip geoip 10.1.1.4 /var/tmp/ip-geolocation-default.zip --json
+myf5 bigip geoip 192.0.2.10 /var/tmp/ip-geolocation-default.zip --json
 ```
 
 #### `download <host> <remote-file> [-o <dest>]` / `pull <host> <remote-file> [-o <dest>]`
 Validates that `<remote-file>` is an `.iso` or `.qkview` and contains no path traversal elements (`ValidateApplianceDownloadPath`). F5 iControl REST serves files from `/shared/images/*.iso`, `/var/config/rest/downloads/*.{iso,qkview}`, and (BIG-IP only) `/var/tmp/qkviews/*.qkview`, streaming in `1 MiB` chunks using HTTP `Content-Range`, and automatically falls back to verified `64 KiB` SCP for other valid paths or when REST returns 404/is unavailable.
 ```bash
 # Download software image from /shared/images/ (attempts 1 MiB REST Content-Range chunks, falls back to SCP)
-myf5 bigip download 10.1.1.4 /shared/images/BIGIP-17.1.1.iso -o ./BIGIP-17.1.1.iso
+myf5 bigip download 192.0.2.10 /shared/images/BIGIP-17.1.1.iso -o ./BIGIP-17.1.1.iso
 
 # Pull diagnostic QKView from /var/tmp/qkviews/ via SCP with known_hosts verification
-myf5 bigip pull 10.1.1.4 /var/tmp/qkviews/diagnostic.qkview -o ./diagnostic.qkview --method scp -u root -i ~/.ssh/id_ed25519 --known-hosts ~/.ssh/known_hosts
+myf5 bigip pull 192.0.2.10 /var/tmp/qkviews/diagnostic.qkview -o ./diagnostic.qkview --method scp -u root -i ~/.ssh/id_ed25519 --known-hosts ~/.ssh/known_hosts
 ```
 
 ### Options
@@ -332,9 +335,12 @@ myf5 bigip pull 10.1.1.4 /var/tmp/qkviews/diagnostic.qkview -o ./diagnostic.qkvi
 - `-o, --output <path>`: Local destination path for downloads (default: OS-aware download directory, e.g. `~/Downloads/<filename>` on Unix or `%USERPROFILE%\Downloads\<filename>` on Windows).
 - `-i, --identity <path>`: Private key path for SSH authentication during SCP transfers (encrypted keys are supported via `SSH_AUTH_SOCK`).
 - `--known-hosts <path>`: OpenSSH `known_hosts` file for host-key verification before sending credentials (also configured via `BIGIP_KNOWN_HOSTS`, `MYF5_SSH_KNOWN_HOSTS`, and `MYF5_STRICT_HOST_KEY_CHECKING=1`).
-- `--cert <path>` / `--cert-key <path>` (`--key-file <path>`): Client TLS certificate and private key for mTLS (`BIGIP_CERT` / `BIGIP_KEY`). Note: Appliance iControl REST clients default to `SkipTLSVerify: true` for self-signed management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is explicitly configured (even when mTLS is enabled).
+- `--ca-cert <path>`: PEM CA certificate bundle for appliance HTTPS verification (or `BIGIP_CA_CERT`). Enables strict TLS verification against the supplied CA bundle + system CAs.
+- `--tls-pin <sha256>`: Exact leaf certificate SHA-256 fingerprint for constant-time certificate pinning (or `BIGIP_TLS_PIN`). Enforces strict TLS pinning even against self-signed management certificates.
+- `--strict-tls`: Enforce strict TLS verification and disable the default self-signed skip (or `MYF5_STRICT_APPLIANCE_TLS=1`).
+- `--cert <path>` / `--cert-key <path>` (`--key-file <path>`): Client TLS certificate and private key for mTLS (`BIGIP_CERT` / `BIGIP_KEY`). Note: Appliance iControl REST clients default to `SkipTLSVerify: true` for self-signed management certificates unless `--strict-tls`, `--ca-cert`, `--tls-pin`, or `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is explicitly configured (even when mTLS is enabled).
 - `--json`: Output machine-readable JSON (for `info`, `serial`, `push`, and `geoip`).
-- **Authentication & TLS**: Set via `BIGIP_PASSWORD`, SSH key / `ssh-agent`, or interactive masked prompt. Appliance REST clients default to `SkipTLSVerify: true` for self-signed management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` is set or mTLS (`--cert`/`--cert-key`) is used; custom root CAs can be loaded via `MYF5_CA_BUNDLE` or `SSL_CERT_FILE`.
+- **Authentication & TLS**: Set via `BIGIP_PASSWORD`, SSH key / `ssh-agent`, or interactive masked prompt. Appliance REST clients default to `SkipTLSVerify: true` for self-signed management certificates unless `--strict-tls`, `--ca-cert`, `--tls-pin`, or `MYF5_STRICT_APPLIANCE_TLS=1` is set; custom root CAs can also be loaded via `MYF5_CA_BUNDLE` or `SSL_CERT_FILE`. When `--ha-peers` is enabled, peer connections inherit the same strict TLS, `--ca-cert`, and `--tls-pin` settings.
 
 ---
 
@@ -393,13 +399,23 @@ myf5 bigiq pull 192.0.2.50 /var/tmp/qkviews/bigiq.qkview -o ./bigiq.qkview --kno
 - `-u, --user <username>`: Administrative user (default: `$BIGIQ_USER`, `$BIGIP_USER`, or `"admin"`).
 - `-p, --port <port>`: Management HTTPS / SSH port.
 - `-m, --method <auto|icontrol|scp>`: Transfer protocol with automatic transport fallback (default: `auto`).
+- `-d, --dest <path>`: Remote directory on appliance.
+- `-o, --output <path>`: Local destination file path.
+- `-i, --identity <path>`: SSH private key for SCP transfer (encrypted keys supported via `SSH_AUTH_SOCK`).
+- `--known-hosts <path>`: OpenSSH `known_hosts` file for host-key verification (`BIGIQ_KNOWN_HOSTS`, `BIGIP_KNOWN_HOSTS`, `MYF5_SSH_KNOWN_HOSTS`, `MYF5_STRICT_HOST_KEY_CHECKING=1`).
+- `--ca-cert <path>`: PEM CA certificate bundle for appliance HTTPS verification (`BIGIQ_CA_CERT` or `BIGIP_CA_CERT`).
+- `--tls-pin <sha256>`: Exact leaf certificate SHA-256 fingerprint for constant-time certificate pinning (`BIGIQ_TLS_PIN` or `BIGIP_TLS_PIN`).
+- `--strict-tls`: Enforce strict TLS verification and disable the default self-signed skip (`MYF5_STRICT_APPLIANCE_TLS=1`).
+- `--cert <path>` / `--cert-key <path>` (`--key-file <path>`): Client TLS certificate and private key for mTLS (`BIGIQ_CERT` / `BIGIQ_KEY`).
+- `--json`: Output machine-readable JSON (for `info`, `serial`, and `push`).
+- **Authentication**: Set via `BIGIQ_PASSWORD` (or `BIGIP_PASSWORD`), SSH key / agent, or enter interactively at the masked terminal prompt.
 
 ---
 
 ## 5.1 `myf5 f5os`
 
 Manage and orchestrate F5OS systems (rSeries appliances, VELOS System Controllers, and VELOS Chassis Partitions) via RESTCONF and ConfD SSH:
-- **RESTCONF API & ConfD SSH**: Connects to the F5OS RESTCONF API on port 8888 (`:8888/restconf/data`) with automatic fallback to port 443 (`:443/api/data` on F5OS 1.8.0+). Obtains and refreshes `X-Auth-Token`. Fails over to ConfD SSH (`ssh -T`) and native Go SCP.
+- **RESTCONF API & ConfD SSH**: Connects to the F5OS RESTCONF API on port 8888 (`:8888/restconf/data`) with automatic fallback to port 443 (`:443/api/data` on F5OS 1.8.0+). Obtains and refreshes `X-Auth-Token`. Falls back to ConfD SSH (`ssh -T`) and native Go SCP.
 - **Strict Security Defaults**: Enforces strict TLS verification by default (`--tls-pin <sha256>`, `--ca-cert <path>`, `MYF5_CA_BUNDLE`, mTLS `--cert`/`--cert-key`; `--insecure` for labs) and strict SSH `known_hosts` verification by default (`--known-hosts <path>`, `F5OS_KNOWN_HOSTS`, `~/.ssh/known_hosts`).
 - **Environment Variables**: `F5OS_USER`, `F5OS_PASSWORD`, `F5OS_PORT`, `F5OS_SSH_PORT`, `F5OS_KEY`, `F5OS_KNOWN_HOSTS`, `F5OS_CA_CERT`, `F5OS_TLS_PIN`, `F5OS_CERT`, `F5OS_CERT_KEY`.
 
@@ -446,13 +462,6 @@ Lists images and files stored on the F5OS system.
 ```bash
 myf5 f5os ls 192.0.2.100 --images --json
 ```
-- `-d, --dest <path>`: Remote directory on appliance.
-- `-o, --output <path>`: Local destination file path.
-- `-i, --identity <path>`: SSH private key for SCP transfer (encrypted keys supported via `SSH_AUTH_SOCK`).
-- `--known-hosts <path>`: OpenSSH `known_hosts` file for host-key verification (`BIGIQ_KNOWN_HOSTS`, `BIGIP_KNOWN_HOSTS`, `MYF5_SSH_KNOWN_HOSTS`, `MYF5_STRICT_HOST_KEY_CHECKING=1`).
-- `--cert <path>` / `--cert-key <path>` (`--key-file <path>`): Client TLS certificate and private key for mTLS (`BIGIQ_CERT` / `BIGIQ_KEY`).
-- `--json`: Output machine-readable JSON (for `info`, `serial`, and `push`).
-- **Authentication**: Set via `BIGIQ_PASSWORD` (or `BIGIP_PASSWORD`), SSH key / agent, or enter interactively at the masked terminal prompt.
 
 ---
 
@@ -464,19 +473,19 @@ Unified command to push software downloads, hotfixes, or packages to any BIG-IP 
 
 ### Syntax
 ```bash
-myf5 push <host> <file> [--method auto|icontrol|scp] [--dest <path>] [--target auto|bigip|bigiq] [--apply-geoip] [--keep-extracted] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--cert <cert>] [--cert-key <key>] [--json]
+myf5 push <host> <file> [--ha-peers] [--method auto|icontrol|scp] [--dest <path>] [--target auto|bigip|bigiq] [--apply-geoip] [--keep-extracted] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--ca-cert <path>] [--tls-pin <sha256>] [--strict-tls] [--cert <cert>] [--cert-key <key>] [--json]
 ```
 
 ### Examples
 ```bash
 # Push software image to BIG-IP with automatic transport fallback
-myf5 push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --target bigip --dest /shared/images --json
+myf5 push 192.0.2.10 /var/tmp/BIGIP-17.1.1.iso --target bigip --dest /shared/images --json
 
 # Push software image to BIG-IQ repository via SCP with known_hosts verification
 myf5 push 192.0.2.50 /var/tmp/BIGIP-17.1.1.iso --target bigiq --method scp --dest /shared/images --known-hosts ~/.ssh/known_hosts
 
 # Push using specific SSH key to /var/tmp
-myf5 push 10.1.1.4 /var/tmp/ip-geolocation-default.zip --dest /var/tmp -i ~/.ssh/f5_deploy
+myf5 push 192.0.2.10 /var/tmp/ip-geolocation-default.zip --dest /var/tmp -i ~/.ssh/f5_deploy
 ```
 
 ---
@@ -490,16 +499,16 @@ Unified command to download `.iso` software images or `.qkview` diagnostic archi
 
 ### Syntax
 ```bash
-myf5 pull <host> <remote-file> [-o <dest>] [--method auto|icontrol|scp] [--target auto|bigip|bigiq] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--cert <cert>] [--cert-key <key>]
+myf5 pull <host> <remote-file> [-o <dest>] [--method auto|icontrol|scp] [--target auto|bigip|bigiq] [--user <user>] [--port <port>] [-i <key>] [--known-hosts <path>] [--ca-cert <path>] [--tls-pin <sha256>] [--strict-tls] [--cert <cert>] [--cert-key <key>]
 ```
 
 ### Examples
 ```bash
 # Pull software image from BIG-IP (attempts 1 MiB REST Content-Range chunks, falls back to SCP)
-myf5 pull 10.1.1.4 /shared/images/BIGIP-17.1.1.iso -o ./BIGIP-17.1.1.iso
+myf5 pull 192.0.2.10 /shared/images/BIGIP-17.1.1.iso -o ./BIGIP-17.1.1.iso
 
 # Pull diagnostic QKView from BIG-IP via SCP with known_hosts verification
-myf5 pull 10.1.1.4 /var/tmp/qkviews/support.qkview -o ./support.qkview --method scp -u root -i ~/.ssh/id_ed25519 --known-hosts ~/.ssh/known_hosts
+myf5 pull 192.0.2.10 /var/tmp/qkviews/support.qkview -o ./support.qkview --method scp -u root -i ~/.ssh/id_ed25519 --known-hosts ~/.ssh/known_hosts
 
 # Pull image from BIG-IQ central repository
 myf5 pull 192.0.2.50 /shared/images/BIGIP-17.1.1.iso --target bigiq
@@ -574,7 +583,7 @@ myf5 wizard
 Top-level alias for `myf5 bigip geoip`. **BIG-IP only** (rejected on BIG-IQ and F5OS because neither hosts TMM GeoIP tables). Uploads, unpacks, installs, and reloads F5 GeoIP database packages directly on a BIG-IP appliance in a single automated command:
 
 ```bash
-myf5 geoip <host> <zip-path> [--keep-extracted] [--method auto|icontrol|scp] [--known-hosts <path>] [--json]
+myf5 geoip <host> <zip-path> [--keep-extracted] [--method auto|icontrol|scp] [--known-hosts <path>] [--ca-cert <path>] [--tls-pin <sha256>] [--strict-tls] [--json]
 ```
 
 ### Actions (per AskF5 K11176):
@@ -621,7 +630,7 @@ myf5 i
 ```
 
 ### Interactive Features:
-- **Built-In `TAB` Autocompletion**: Press `TAB` at the `myf5>` prompt to autocomplete primary commands (`downloads`, `cases`, `wizard`, `ihealth`, `bigip`, `bigiq`, `push`, `pull`, `geoip`, `proxy`, `doctor`, `interactive`, `version`, `help`, `clear`, `exit`, `quit`), subcommands, and command-specific flags.
+- **Built-In `TAB` Autocompletion**: Press `TAB` at the `myf5>` prompt to autocomplete primary commands (`downloads`, `cases`, `wizard`, `ihealth`, `bigip`, `bigiq`, `f5os`, `push`, `pull`, `geoip`, `proxy`, `doctor`, `interactive`, `version`, `help`, `clear`, `exit`, `quit`), subcommands, and command-specific flags.
 - **In-Process Command Isolation**: Failed commands or `Ctrl+C` interrupts cancel only the active command and return cleanly to the `myf5>` prompt without terminating your interactive session.
 - **Built-In Shell Commands**: Type `clear` / `cls` to clear the terminal screen, or `exit` / `quit` / `q` (or `Ctrl+D`) to exit.
 
@@ -630,7 +639,7 @@ Within the interactive shell, execute commands directly without the `myf5` prefi
 myf5> doctor
 myf5> downloads families
 myf5> cases list
-myf5> bigip info 10.1.1.4
+myf5> bigip info 192.0.2.10
 myf5> exit
 ```
 

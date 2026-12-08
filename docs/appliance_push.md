@@ -21,7 +21,7 @@ By embedding both **iControl REST chunked transfer** and **verified native Go SC
    - **Upload**: Breaks payloads into `512 KiB` (`524,288` bytes, `DefaultUploadChunkSize`) chunks transferred sequentially to `/mgmt/shared/file-transfer/uploads/<filename>` (staging in `/var/config/rest/downloads/<filename>` and promoting via `/mgmt/tm/util/bash`) or `/mgmt/cm/autodeploy/software-image-uploads/<filename>` for `.iso` images on BIG-IQ.
    - **Download**: Streams `.iso` and `.qkview` files in `1 MiB` HTTP `Content-Range` chunks from `/mgmt/cm/autodeploy/software-image-downloads/`, `/mgmt/cm/autodeploy/qkview-downloads/`, or `/mgmt/shared/file-transfer/downloads/` (supporting single-response `200 OK` on BIG-IQ).
    - Ideal when SSH access is restricted by firewall policies, or when working through HTTPS reverse proxies and cloud access environments (e.g., F5 Unified Demonstration Framework / UDF).
-   - Ideal when SSH access is restricted by firewall policies, or when working through HTTPS reverse proxies and cloud access environments (e.g., F5 Unified Demonstration Framework / UDF).
+   - **Opt-In Zero-Trust TLS**: Remains backward-compatible with default self-signed management certificates (`SkipTLSVerify: true`) unless `--tls-pin <sha256>` (`BIGIP_TLS_PIN` / `BIGIQ_TLS_PIN`), `--ca-cert <path>` (`BIGIP_CA_CERT` / `BIGIQ_CA_CERT`), `--strict-tls`, or `MYF5_STRICT_APPLIANCE_TLS=1` is set (or `--push-tls-pin` / `--push-ca-cert` / `--push-strict-tls` on `downloads get --push`). When `--ha-peers` is enabled, peer connections inherit the same strict TLS, custom CA, and TLS pinning settings.
 
 3. **Native Go SCP over SSH** (`--method scp`)
    - Operates over SSH (port 22 or custom port).
@@ -80,10 +80,10 @@ Fan-out is opt-in because including a peer means using the credentials you suppl
 
 ```bash
 # Collect a QKView from every HA group member
-myf5 bigip qkview 10.1.1.4 --user admin --ha-peers
+myf5 bigip qkview 192.0.2.10 --user admin --ha-peers
 
 # Stage an image on every HA group member (no upgrade, no failover)
-myf5 bigip push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --ha-peers
+myf5 bigip push 192.0.2.10 /var/tmp/BIGIP-17.1.1.iso --ha-peers
 ```
 
 ---
@@ -366,14 +366,14 @@ myf5 push 192.0.2.50 /var/tmp/BIGIP-17.1.1-0.0.6.iso \
 - **Verified SCP Fallback**: Automatically falls back to verified `64 KiB` SCP if REST returns 404 or is unavailable.
 
 ```bash
-# Download a software image from /shared/images/ (attempts 1 MiB REST Content-Range chunks, auto-fails over to SCP)
-myf5 bigip download 10.1.1.4 /shared/images/BIGIP-17.1.1-0.0.6.iso -o ./BIGIP-17.1.1.iso
+# Download a software image from /shared/images/ (attempts 1 MiB REST Content-Range chunks, falls back to SCP)
+myf5 bigip download 192.0.2.10 /shared/images/BIGIP-17.1.1-0.0.6.iso -o ./BIGIP-17.1.1.iso
 
 # Download a diagnostic QKView via native SCP with known_hosts verification
-myf5 bigip download 10.1.1.4 /var/tmp/qkviews/support.qkview -o ./support.qkview --method scp --known-hosts ~/.ssh/known_hosts
+myf5 bigip download 192.0.2.10 /var/tmp/qkviews/support.qkview -o ./support.qkview --method scp --known-hosts ~/.ssh/known_hosts
 
 # Unified pull command with specific SSH identity key
-myf5 pull 10.1.1.4 /var/tmp/qkviews/support.qkview -o ./support.qkview -i ~/.ssh/id_ed25519 --known-hosts ~/.ssh/known_hosts
+myf5 pull 192.0.2.10 /var/tmp/qkviews/support.qkview -o ./support.qkview -i ~/.ssh/id_ed25519 --known-hosts ~/.ssh/known_hosts
 
 # Download from BIG-IQ central repository
 myf5 bigiq download 192.0.2.50 /shared/images/BIGIP-17.1.1-0.0.6.iso -o ./BIGIP-17.1.1.iso
@@ -388,13 +388,13 @@ Generating a complete QKView diagnostic archive is critical for troubleshooting 
 
 ```bash
 # Generate and download QKView from BIG-IP
-myf5 bigip qkview 10.1.1.4 --user admin --known-hosts ~/.ssh/known_hosts
+myf5 bigip qkview 192.0.2.10 --user admin --known-hosts ~/.ssh/known_hosts
 
 # Generate and download QKView from BIG-IQ
 myf5 bigiq qkview 192.0.2.50 --user admin --known-hosts ~/.ssh/known_hosts
 
 # Or via top-level shortcut
-myf5 qkview 10.1.1.4 --user admin
+myf5 qkview 192.0.2.10 --user admin
 ```
 
 1. **Remote Generation**: On BIG-IP, calls `/mgmt/tm/util/qkview` with arguments `-s0 -f /var/tmp/qkviews/<filename>` (or initiates an asynchronous task via `/mgmt/cm/autodeploy/qkview`) with live spinner reporting. On BIG-IQ, when REST `/mgmt/tm/util/qkview` or `/mgmt/tm/util/bash` is restricted, routes directly to SSH/SCP (`/var/tmp` QKView generation and SCP retrieval).
@@ -460,7 +460,7 @@ If the downloaded file fails checksum verification, the pipeline terminates imme
 myf5 downloads get "BIG-IP" "big-ip_v17.x" "17.1.1" \
     "Base Software & ISO Releases" "BIGIP-17.1.1-0.0.6.iso" \
     -o /var/tmp/BIGIP-17.1.1.iso \
-    --push 10.1.1.4 \
+    --push 192.0.2.10 \
     --push-method icontrol \
     --push-dest /shared/images \
     --push-known-hosts ~/.ssh/known_hosts
@@ -471,7 +471,7 @@ myf5 downloads get "BIG-IP" "big-ip_v17.x" "17.1.1" \
 myf5 downloads get "BIG-IP" "big-ip_v17.x" "17.1.1" \
     "GeoLocationUpdates" "ip-geolocation-default.zip" \
     -o /var/tmp/ip-geolocation-default.zip \
-    --push 10.1.1.4 \
+    --push 192.0.2.10 \
     --apply-geoip \
     --push-known-hosts ~/.ssh/known_hosts
 ```
@@ -503,11 +503,11 @@ F5 iControl REST handles file transfers via a multipart/chunked endpoint managed
 - **Headers**:
   ```http
   POST /mgmt/shared/file-transfer/uploads/BIGIP-17.1.1.iso HTTP/1.1
-  Host: 10.1.1.4
+  Host: 192.0.2.10
   Authorization: Basic <REDACTED_BASE64>
   Content-Type: application/octet-stream
   Content-Range: 0-524287/2516582400
-  User-Agent: myf5-cli-go/1.0.0
+  User-Agent: myf5-cli-go/1.2.0
   ```
 
 #### Chunk Header Mathematics
