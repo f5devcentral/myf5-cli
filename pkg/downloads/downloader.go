@@ -64,7 +64,7 @@ func DownloadFile(
 	if err != nil {
 		return fmt.Errorf("failed to create download request: %w", err)
 	}
-	req.Header.Set("User-Agent", "myf5-cli-go-downloader/1.0.0")
+	req.Header.Set("User-Agent", "myf5-cli-go-downloader/"+client.Version)
 
 	// Long timeout for large image downloads (e.g. 10 GB ISOs)
 	httpClient := downloadHTTPClient

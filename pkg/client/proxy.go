@@ -333,7 +333,7 @@ func dialHTTPConnect(ctx context.Context, proxyURL *url.URL, targetAddr string) 
 	}()
 
 	// Prepare HTTP CONNECT request
-	connectReq := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: myf5-cli-tunnel/1.0\r\n", targetAddr, targetAddr)
+	connectReq := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: myf5-cli-tunnel/%s\r\n", targetAddr, targetAddr, Version)
 	if proxyURL.User != nil {
 		user := proxyURL.User.Username()
 		pass, _ := proxyURL.User.Password()

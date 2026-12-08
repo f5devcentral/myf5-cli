@@ -394,3 +394,12 @@ func TestSecureTLSConfig_CustomCABundle(t *testing.T) {
 		}
 	}
 }
+
+func TestVersionAndDefaultUserAgent(t *testing.T) {
+	if Version != "1.2.0" {
+		t.Errorf("expected Version %q, got %q", "1.2.0", Version)
+	}
+	if DefaultUserAgent != "myf5-cli-go/1.2.0" {
+		t.Errorf("expected DefaultUserAgent %q, got %q", "myf5-cli-go/1.2.0", DefaultUserAgent)
+	}
+}

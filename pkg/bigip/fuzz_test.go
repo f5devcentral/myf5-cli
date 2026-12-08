@@ -2,6 +2,7 @@ package bigip
 
 import (
 	"bytes"
+	"encoding/hex"
 	"path"
 	"strings"
 	"testing"
@@ -181,5 +182,31 @@ func FuzzParseTmshOutput(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, text string) {
 		_ = parseTmshOutput(text)
+	})
+}
+
+func FuzzNormalizeTLSPin(f *testing.F) {
+	f.Add("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	f.Add("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	f.Add("SHA-256:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef")
+	f.Add("")
+	f.Add("not-hex")
+	f.Add("abcd")
+	f.Add("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01")
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		pin, canon, err := NormalizeTLSPin(raw)
+		if err == nil {
+			if len(canon) != 64 {
+				t.Fatalf("NormalizeTLSPin accepted raw %q but canon len is %d", raw, len(canon))
+			}
+			decoded, decErr := hex.DecodeString(canon)
+			if decErr != nil || len(decoded) != 32 {
+				t.Fatalf("NormalizeTLSPin canon is not 32 decoded bytes: %v", decErr)
+			}
+			if len(pin) != 32 || pin != [32]byte(decoded) {
+				t.Fatalf("NormalizeTLSPin returned array mismatch")
+			}
+		}
 	})
 }

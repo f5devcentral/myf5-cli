@@ -3,7 +3,12 @@ package bigip
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -228,6 +233,9 @@ func ParseAndValidateApplianceHost(rawHost string, defaultPort int) (scheme, cle
 	return scheme, cleanHost, port, isIPv6, nil
 }
 
+// ErrTLSPinMismatch is returned when the server leaf certificate SHA-256 does not match the pinned fingerprint.
+var ErrTLSPinMismatch = errors.New("TLS certificate SHA-256 pin mismatch")
+
 // ClientOptions specifies connection and authentication parameters for BIG-IP / BIG-IQ appliances.
 type ClientOptions struct {
 	Host           string
@@ -237,10 +245,36 @@ type ClientOptions struct {
 	PasswordBytes  []byte
 	TargetType     string
 	SkipTLSVerify  bool
+	CACertPath     string
+	TLSPinSHA256   string
 	ClientCertPath string
 	ClientKeyPath  string
 	Timeout        time.Duration
 	HTTPClient     *http.Client
+}
+
+// NormalizeTLSPin parses and validates a SHA-256 certificate fingerprint.
+// It accepts plain 64-character hex or colon/space/hyphen-separated hex, with an optional "sha256:" prefix.
+func NormalizeTLSPin(raw string) ([32]byte, string, error) {
+	var zero [32]byte
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return zero, "", errors.New("TLS pin cannot be empty")
+	}
+	lower := strings.ToLower(s)
+	lower = strings.TrimPrefix(lower, "sha256:")
+	lower = strings.TrimPrefix(lower, "sha-256:")
+	cleaned := strings.NewReplacer(":", "", " ", "", "-", "").Replace(lower)
+	if len(cleaned) != 64 {
+		return zero, "", fmt.Errorf("invalid TLS SHA-256 pin: expected 64 hex characters, got %d", len(cleaned))
+	}
+	decoded, err := hex.DecodeString(cleaned)
+	if err != nil || len(decoded) != 32 {
+		return zero, "", fmt.Errorf("invalid TLS SHA-256 pin: must be valid hexadecimal")
+	}
+	var out [32]byte
+	copy(out[:], decoded)
+	return out, cleaned, nil
 }
 
 func isTruthyEnv(key string) bool {
@@ -282,6 +316,24 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 			return nil, err
 		}
 	}
+	caCertPath := strings.TrimSpace(opts.CACertPath)
+	if caCertPath != "" {
+		cleanCA, err := ValidateCredentialFilePath(caCertPath, "CA certificate")
+		if err != nil {
+			return nil, err
+		}
+		caCertPath = cleanCA
+	}
+	tlsPin := strings.TrimSpace(opts.TLSPinSHA256)
+	var expectedPin [32]byte
+	var expectedPinHex string
+	if tlsPin != "" {
+		var pinErr error
+		expectedPin, expectedPinHex, pinErr = NormalizeTLSPin(tlsPin)
+		if pinErr != nil {
+			return nil, pinErr
+		}
+	}
 
 	scheme, cleanHost, port, _, err := ParseAndValidateApplianceHost(opts.Host, opts.Port)
 	if err != nil {
@@ -293,29 +345,80 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 		timeout = 60 * time.Minute
 	}
 
-	skipTLS := opts.SkipTLSVerify
-	if isTruthyEnv("MYF5_STRICT_APPLIANCE_TLS") {
-		skipTLS = false
-	}
-
 	var httpClient *http.Client
 	if opts.HTTPClient != nil {
 		httpClient = opts.HTTPClient
-	} else if opts.ClientCertPath != "" {
-		cert, err := client.LoadClientCertificate(opts.ClientCertPath, opts.ClientKeyPath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load client certificate: %w", err)
-		}
-		if skipTLS {
-			httpClient = client.NewInsecureHTTPClientWithCert(timeout, cert)
-		} else {
-			httpClient = client.NewSecureHTTPClientWithCert(timeout, cert)
-		}
 	} else {
-		if skipTLS {
-			httpClient = client.NewInsecureHTTPClient(timeout)
+		var clientCerts []tls.Certificate
+		if opts.ClientCertPath != "" {
+			cert, err := client.LoadClientCertificate(opts.ClientCertPath, opts.ClientKeyPath)
+			if err != nil {
+				return nil, fmt.Errorf("failed to load client certificate: %w", err)
+			}
+			if cert != nil {
+				clientCerts = append(clientCerts, *cert)
+			}
+		}
+
+		if tlsPin != "" {
+			// Exact leaf certificate SHA-256 pinning takes precedence over SkipTLSVerify.
+			cfg := client.SecureTLSConfigWithCerts(true, clientCerts...)
+			cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 {
+					return fmt.Errorf("%w: server presented no TLS certificate", ErrTLSPinMismatch)
+				}
+				actual := sha256.Sum256(rawCerts[0])
+				if subtle.ConstantTimeCompare(actual[:], expectedPin[:]) != 1 {
+					return fmt.Errorf("%w: got %s, expected %s", ErrTLSPinMismatch, hex.EncodeToString(actual[:]), expectedPinHex)
+				}
+				return nil
+			}
+			httpClient = &http.Client{
+				Transport:     client.NewProductionTransport(cfg),
+				Timeout:       timeout,
+				CheckRedirect: client.SecureRedirectPolicy,
+			}
+		} else if caCertPath != "" {
+			pemBytes, readErr := os.ReadFile(caCertPath)
+			if readErr != nil {
+				return nil, fmt.Errorf("failed to read CA certificate %s: %w", caCertPath, readErr)
+			}
+			cfg := client.SecureTLSConfigWithCerts(false, clientCerts...)
+			pool := cfg.RootCAs
+			if pool == nil {
+				sysPool, sysErr := x509.SystemCertPool()
+				if sysErr != nil || sysPool == nil {
+					pool = x509.NewCertPool()
+				} else {
+					pool = sysPool
+				}
+			}
+			if !pool.AppendCertsFromPEM(pemBytes) {
+				return nil, fmt.Errorf("failed to parse any valid PEM certificates from CA bundle %s", caCertPath)
+			}
+			cfg.RootCAs = pool
+			httpClient = &http.Client{
+				Transport:     client.NewProductionTransport(cfg),
+				Timeout:       timeout,
+				CheckRedirect: client.SecureRedirectPolicy,
+			}
 		} else {
-			httpClient = client.NewSecureHTTPClient(timeout)
+			skipTLS := opts.SkipTLSVerify
+			if isTruthyEnv("MYF5_STRICT_APPLIANCE_TLS") {
+				skipTLS = false
+			}
+			if len(clientCerts) > 0 {
+				cert := clientCerts[0]
+				if skipTLS {
+					httpClient = client.NewInsecureHTTPClientWithCert(timeout, &cert)
+				} else {
+					httpClient = client.NewSecureHTTPClientWithCert(timeout, &cert)
+				}
+			} else if skipTLS {
+				httpClient = client.NewInsecureHTTPClient(timeout)
+			} else {
+				httpClient = client.NewSecureHTTPClient(timeout)
+			}
 		}
 	}
 
@@ -1142,7 +1245,7 @@ func (c *Client) setAuth(req *http.Request) {
 
 	if tokenCopy != "" {
 		req.Header.Set("X-F5-Auth-Token", tokenCopy)
-		req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+		req.Header.Set("User-Agent", client.DefaultUserAgent)
 		return
 	}
 
@@ -1151,7 +1254,7 @@ func (c *Client) setAuth(req *http.Request) {
 		pwBytes = []byte(c.Password)
 	}
 	if len(pwBytes) == 0 && c.hasClientCert() {
-		req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+		req.Header.Set("User-Agent", client.DefaultUserAgent)
 		return
 	}
 	buf := make([]byte, len(c.Username)+1+len(pwBytes))
@@ -1162,7 +1265,7 @@ func (c *Client) setAuth(req *http.Request) {
 	auth.ZeroBytes(buf)
 
 	req.Header.Set("Authorization", "Basic "+authHeader)
-	req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+	req.Header.Set("User-Agent", client.DefaultUserAgent)
 }
 
 func (c *Client) storeTokensLocked(accessToken, refresh string) {
@@ -1191,7 +1294,7 @@ func (c *Client) postAuthTokenPayload(ctx context.Context, endpointURL string, p
 		return "", "", 0, fmt.Errorf("failed to create login request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+	req.Header.Set("User-Agent", client.DefaultUserAgent)
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {

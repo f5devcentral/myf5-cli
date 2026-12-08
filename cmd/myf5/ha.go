@@ -36,7 +36,7 @@ type haTarget struct {
 // Peers are only ever added when the operator passed --ha-peers, because fanning
 // out means replaying the credentials supplied for host against another machine
 // that the operator did not name.
-func detectHATargets(ctx context.Context, host, targetKind, user, pw string, pwBytes []byte, certPath, certKeyPath string, port int, includePeers bool, quiet bool) []haTarget {
+func detectHATargets(ctx context.Context, host, targetKind, user, pw string, pwBytes []byte, certPath, certKeyPath string, port int, includePeers bool, quiet bool, strictTLS bool, caCertPath, tlsPin string) []haTarget {
 	self := []haTarget{{Host: host, Label: host}}
 
 	if strings.EqualFold(targetKind, "BIG-IQ") {
@@ -53,6 +53,9 @@ func detectHATargets(ctx context.Context, host, targetKind, user, pw string, pwB
 		Password:       pw,
 		PasswordBytes:  pwBytes,
 		TargetType:     targetKind,
+		SkipTLSVerify:  !strictTLS,
+		CACertPath:     caCertPath,
+		TLSPinSHA256:   tlsPin,
 		ClientCertPath: certPath,
 		ClientKeyPath:  certKeyPath,
 	})

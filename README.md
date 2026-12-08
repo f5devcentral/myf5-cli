@@ -22,10 +22,10 @@ A high-performance, memory-safe, zero-dependency Go CLI and client library for *
 - **Signal Handling & Interruption Safety**: Comprehensive trap for `SIGINT` (Ctrl+C) and `SIGTERM` across all commands; ensures partial `.part` downloads are pruned, active SSH channels and TCP sockets are closed gracefully, and no orphaned processes linger.
 - **MyF5 Downloads API Client**: Targets `api.software.downloads.f5.com` over the `/v1/downloads-management/v1/...` gateway route with automatic fallback and HTTP 429 rate-limit backoff.
 - **Two-Tier Zero-Secret CLI Security**: Tier 1 (`pkg/auth.CheckNoCLISecrets` on `os.Args[1:]`) blocks all 22 global secret flags with exit code `2` before command dispatch; Tier 2 (`cmd/myf5.rejectSecretFlag`) blocks `--pass`, `-P`, and `--ssh-passphrase` with exit code `1` in appliance flag parsers.
-- **SSH `known_hosts` & TLS Hardening**: Pre-authentication OpenSSH `known_hosts` verification (`--known-hosts`, `--push-known-hosts`, `BIGIP_KNOWN_HOSTS`, `BIGIQ_KNOWN_HOSTS`, `F5OS_KNOWN_HOSTS`, `MYF5_SSH_KNOWN_HOSTS`, `MYF5_STRICT_HOST_KEY_CHECKING=1`), PQC hybrid TLS 1.2–1.3 (`X25519MLKEM768`), strict appliance TLS (`MYF5_STRICT_APPLIANCE_TLS=1`), F5OS strict TLS and SSH defaults, and custom root CA bundle loading (`MYF5_CA_BUNDLE`, `SSL_CERT_FILE`).
+- **SSH `known_hosts` & TLS Hardening**: Pre-authentication OpenSSH `known_hosts` verification (`--known-hosts`, `--push-known-hosts`, `BIGIP_KNOWN_HOSTS`, `BIGIQ_KNOWN_HOSTS`, `F5OS_KNOWN_HOSTS`, `MYF5_SSH_KNOWN_HOSTS`, `MYF5_STRICT_HOST_KEY_CHECKING=1`), PQC hybrid TLS 1.2–1.3 (`X25519MLKEM768`), opt-in BIG-IP/BIG-IQ zero-trust TLS (`--tls-pin`, `--ca-cert`, `--strict-tls`, `--push-tls-pin`, `--push-ca-cert`, `--push-strict-tls`, `BIGIP_TLS_PIN`, `BIGIQ_TLS_PIN`, `BIGIP_CA_CERT`, `BIGIQ_CA_CERT`, `MYF5_STRICT_APPLIANCE_TLS=1` — with default self-signed compatibility when unset and full inheritance across `--ha-peers`), F5OS strict TLS and SSH defaults, and custom root CA bundle loading (`MYF5_CA_BUNDLE`, `SSL_CERT_FILE`).
 - **Multiple Credential Formats & Guided Doctor Setup**: Automatically discovers credentials in `F5_CLIENT_ID` / `F5_CLIENT_SECRET` (and dedicated `IHEALTH_CLIENT_ID` / `IHEALTH_CLIENT_SECRET`) environment variables or `~/.f5api_credentials` (both `KEY=VALUE` and `[profile]` INI formats). Guided interactive setup (`myf5 doctor --configure`) securely writes credentials with POSIX `0600` permissions or native Windows protected NTFS DACLs (`icacls`).
 - **Interactive Console & REPL**: Menu-driven terminal TUI for catalog exploration (`myf5 downloads browse`), interactive CLI shell (`myf5 interactive` / `myf5 i`), with `NO_COLOR` support for disabling ANSI color sequences.
-- **Universal Appliance Connectivity**: Seamlessly supports standard LAN management IPs (`10.1.1.4`), custom management ports (`:8443`), and cloud/UDF access proxies (`https://*.access.udf.f5.com`).
+- **Universal Appliance Connectivity**: Seamlessly supports standard LAN management IPs (`192.0.2.10`), custom management ports (`:8443`), and cloud/UDF access proxies (`https://*.access.udf.f5.com`).
 
 ---
 
@@ -95,7 +95,7 @@ myf5-cli/
 ## Installation & Building
 
 ### Pre-Compiled Binaries
-Download pre-built standalone binaries for Linux, macOS, and Windows from the [GitHub Releases page](https://github.com/f5devcentral/myf5-cli/releases).
+Download pre-built standalone binaries for Linux (`linux/amd64` `myf5-linux-amd64`, `linux/arm64` `myf5-linux-arm64`), macOS (`darwin/amd64` `myf5-darwin-amd64`, `darwin/arm64` `myf5-darwin-arm64`), and Windows (`windows/amd64` `myf5-windows-amd64.exe`, `windows/arm64` `myf5-windows-arm64.exe`) from the [GitHub Releases page](https://github.com/f5devcentral/myf5-cli/releases).
 
 ### Developer Build with GNU Make
 ```bash
@@ -215,7 +215,7 @@ All probes are read-only `GET`s or token requests, and bearer tokens and API usa
 # Download and push directly to BIG-IP or BIG-IQ appliance in one step
 ./bin/myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 "Base Software & ISO Releases" BIGIP-17.1.1-0.0.6.iso \
     -o /var/tmp/BIGIP-17.1.1.iso \
-    --push 10.1.1.4 \
+    --push 192.0.2.10 \
     --push-target bigip \
     --push-method icontrol \
     --push-dest /shared/images \
@@ -256,7 +256,7 @@ All probes are read-only `GET`s or token requests, and bearer tokens and API usa
   --timezone "(GMT-08:00) Pacific Time (US & Canada)"
 
 # Or auto-populate from a live BIG-IP / BIG-IQ / F5OS or local .qkview/.tgz file:
-./bin/myf5 cases create --from-appliance 10.1.1.4 \
+./bin/myf5 cases create --from-appliance 192.0.2.10 \
   --subject "SSL handshake failures" --description "Details here." \
   --priority "4 - General Assistance" --reason "General Problem" \
   --email you@example.com \
@@ -287,41 +287,41 @@ Works with local management IPs, lab appliances, or cloud/UDF external access pr
 
 ```bash
 # Check TMOS readiness (exits 0 when READY, 1 when NOT READY or on error)
-./bin/myf5 bigip ready 10.1.1.4
+./bin/myf5 bigip ready 192.0.2.10
 
 # Check TMOS readiness (via UDF or Cloud Access Proxy)
 ./bin/myf5 bigip ready https://00000000-0000-0000-0000-000000000000.access.udf.f5.com/
 
 # Inspect appliance version, edition, build, and serial (supports live host or offline .qkview)
-./bin/myf5 bigip info 10.1.1.4 --user admin --json
+./bin/myf5 bigip info 192.0.2.10 --user admin --json
 ./bin/myf5 bigip info /var/tmp/support.qkview --json
 
 # Retrieve chassis/system serial number (supports live host or offline .qkview)
-./bin/myf5 bigip serial 10.1.1.4 --user admin --json
+./bin/myf5 bigip serial 192.0.2.10 --user admin --json
 
 # Trigger full, non-truncating QKView generation (-s0) with resilient download
-./bin/myf5 bigip qkview 10.1.1.4 --user admin --known-hosts ~/.ssh/known_hosts
+./bin/myf5 bigip qkview 192.0.2.10 --user admin --known-hosts ~/.ssh/known_hosts
 
 # Collect one QKView per HA group member (support usually needs both nodes)
-./bin/myf5 bigip qkview 10.1.1.4 --user admin --ha-peers
+./bin/myf5 bigip qkview 192.0.2.10 --user admin --ha-peers
 
 # Stage the same image on every HA group member (no upgrade, no failover)
-./bin/myf5 bigip push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --ha-peers
+./bin/myf5 bigip push 192.0.2.10 /var/tmp/BIGIP-17.1.1.iso --ha-peers
 
 # Push software ISO to BIG-IP /shared/images with automatic transport fallback (default)
-./bin/myf5 bigip push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --dest /shared/images --json
+./bin/myf5 bigip push 192.0.2.10 /var/tmp/BIGIP-17.1.1.iso --dest /shared/images --json
 
 # Push engineering hotfix via native Go SCP over SSH with known_hosts verification
-./bin/myf5 bigip push 10.1.1.4 /var/tmp/Hotfix-BIGIP-17.1.1.1.0.0.2-ENG.iso --method scp -i ~/.ssh/f5_key --known-hosts ~/.ssh/known_hosts
+./bin/myf5 bigip push 192.0.2.10 /var/tmp/Hotfix-BIGIP-17.1.1.1.0.0.2-ENG.iso --method scp -i ~/.ssh/f5_key --known-hosts ~/.ssh/known_hosts
 
 # Pull/download software image or QKView from BIG-IP appliance
-./bin/myf5 bigip download 10.1.1.4 /shared/images/BIGIP-17.1.1.iso -o ./BIGIP-17.1.1.iso
-./bin/myf5 bigip pull 10.1.1.4 /var/tmp/qkviews/support.qkview -o ./support.qkview
+./bin/myf5 bigip download 192.0.2.10 /shared/images/BIGIP-17.1.1.iso -o ./BIGIP-17.1.1.iso
+./bin/myf5 bigip pull 192.0.2.10 /var/tmp/qkviews/support.qkview -o ./support.qkview
 
 # Push and activate GeoIP database archive in one step (BIG-IP only)
-./bin/myf5 bigip push 10.1.1.4 /var/tmp/ip-geolocation-default.zip --apply-geoip --json
+./bin/myf5 bigip push 192.0.2.10 /var/tmp/ip-geolocation-default.zip --apply-geoip --json
 # Or invoke direct GeoIP installer
-./bin/myf5 bigip geoip 10.1.1.4 /var/tmp/ip-geolocation-default.zip --json
+./bin/myf5 bigip geoip 192.0.2.10 /var/tmp/ip-geolocation-default.zip --json
 ```
 
 ### 6. BIG-IQ Systems & Image Transfer
@@ -329,7 +329,7 @@ First-class parity with `myf5 bigip` across `ready`, `info`, `serial`, `qkview`,
 - **Token Authentication**: Authenticates via `POST /mgmt/shared/authn/login` with `{"username":"...","password":"..."}` (omitting `loginProviderName` per BIG-IQ REST API schema, with automatic fallback if required), refreshes tokens within 5 minutes of expiry via `POST /mgmt/shared/authn/exchange`, and stops immediately after 1 failed login attempt (`loginFailedErr`) to prevent appliance account lockout.
 - **Readiness Probes**: When `/mgmt/tm/sys/ready` returns `403`/`404` on BIG-IQ, `ready` automatically probes `/mgmt/shared/echo`, `/mgmt/cm/system/machineid-resolver`, and `/mgmt/shared/failover-state` (exiting `0` when `READY` and `1` when `NOT READY` or on error).
 - **System Info & Serial**: Queries `/mgmt/shared/identified-devices/config/device-info` and `/mgmt/shared/resolver/device-groups/cm-shared-all-big-iqs/devices`, keeping hardware `ChassisSerialNumber` (`serialNumber`) distinct from UUID `machineId`.
-- **Upload, Download & QKView**: Streams `.iso` images to `/mgmt/cm/autodeploy/software-image-uploads/<filename>`, fails over (or routes directly for non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP when `webd` blocks `/mgmt/tm/util/bash` (`403 Forbidden`), supports single-response `200 OK` and `1 MiB` HTTP `Content-Range` downloads from `/mgmt/shared/file-transfer/downloads/`, and routes `qkview` directly to SSH/SCP (`/var/tmp`) when REST QKView endpoints are restricted.
+- **Upload, Download & QKView**: Streams `.iso` images to `/mgmt/cm/autodeploy/software-image-uploads/<filename>`, falls back (or routes directly for non-ISO paths like `/var/tmp`) to verified `64 KiB` SCP when `webd` blocks `/mgmt/tm/util/bash` (`403 Forbidden`), supports single-response `200 OK` and `1 MiB` HTTP `Content-Range` downloads from `/mgmt/shared/file-transfer/downloads/`, and routes `qkview` directly to SSH/SCP (`/var/tmp`) when REST QKView endpoints are restricted.
 
 ```bash
 # Check BIG-IQ management plane readiness (exits 0 when READY, 1 when NOT READY)
@@ -354,7 +354,7 @@ First-class parity with `myf5 bigip` across `ready`, `info`, `serial`, `qkview`,
 
 ### 7. F5OS Systems (rSeries & VELOS)
 Dedicated command suite (`myf5 f5os`) for managing F5OS-A (rSeries) and F5OS-C (VELOS System Controller and Chassis Partition):
-- **RESTCONF API & ConfD SSH**: Connects to F5OS RESTCONF on port 8888 (`:8888/restconf/data`) with automatic fallback to port 443 (`:443/api/data` on F5OS 1.8.0+). Obtains and refreshes `X-Auth-Token`. Fails over to ConfD SSH (`ssh -T`) and native Go SCP.
+- **RESTCONF API & ConfD SSH**: Connects to F5OS RESTCONF on port 8888 (`:8888/restconf/data`) with automatic fallback to port 443 (`:443/api/data` on F5OS 1.8.0+). Obtains and refreshes `X-Auth-Token`. Falls back to ConfD SSH (`ssh -T`) and native Go SCP.
 - **Strict Security Defaults**: Enforces strict TLS verification by default (`--tls-pin <sha256>`, `--ca-cert <path>`, `MYF5_CA_BUNDLE`, mTLS `--cert`/`--cert-key`; `--insecure` for labs) and strict SSH `known_hosts` verification by default (`--known-hosts <path>`, `F5OS_KNOWN_HOSTS`, `~/.ssh/known_hosts`).
 - **Image Staging & QKViews**: Staging base `.iso` images (`images/staging/`), tenant `.bundle` or `.qcow2.zip` images (`images/tenant/` or `images/`), and generating/retrieving `.tgz` QKViews.
 
@@ -383,16 +383,16 @@ Dedicated command suite (`myf5 f5os`) for managing F5OS-A (rSeries) and F5OS-C (
 Top-level appliance commands automatically detect or accept `--target auto|bigip|bigiq` (accepting `"BIG-IQ"`, `"big-iq"`, `"bigiq"`, `"BIG-IP"`, `"big-ip"`, `"bigip"`, or `"auto"`):
 ```bash
 # Top-level readiness, info, serial, and QKView shortcuts
-./bin/myf5 ready 10.1.1.4
-./bin/myf5 info 10.1.1.4 --json
-./bin/myf5 serial 10.1.1.4 --json
-./bin/myf5 qkview 10.1.1.4
+./bin/myf5 ready 192.0.2.10
+./bin/myf5 info 192.0.2.10 --json
+./bin/myf5 serial 192.0.2.10 --json
+./bin/myf5 qkview 192.0.2.10
 
 # Push file to any appliance with target selection and automatic transport fallback
-./bin/myf5 push 10.1.1.4 /var/tmp/BIGIP-17.1.1.iso --target bigip --dest /shared/images --known-hosts ~/.ssh/known_hosts
+./bin/myf5 push 192.0.2.10 /var/tmp/BIGIP-17.1.1.iso --target bigip --dest /shared/images --known-hosts ~/.ssh/known_hosts
 
 # Pull .iso or .qkview from /shared/images, /var/config/rest/downloads, /var/tmp, or /shared/tmp
-./bin/myf5 pull 10.1.1.4 /var/tmp/qkviews/support.qkview -o ./support.qkview --target auto -i ~/.ssh/id_ed25519 --known-hosts ~/.ssh/known_hosts
+./bin/myf5 pull 192.0.2.10 /var/tmp/qkviews/support.qkview -o ./support.qkview --target auto -i ~/.ssh/id_ed25519 --known-hosts ~/.ssh/known_hosts
 ```
 
 ### 9. Automated GeoIP Deployment Engine (BIG-IP Only)
@@ -401,10 +401,10 @@ Automate the end-to-end lifecycle of Digital Envoy GeoIP updates on **BIG-IP** a
 # Download latest GeoIP update package and apply to BIG-IP in a single pipeline:
 ./bin/myf5 downloads get "BIG-IP" "big-ip_v17.x" "17.1.1" "GeoLocationUpdates" \
     "ip-geolocation-default.zip" -o /var/tmp/geoip.zip \
-    --push 10.1.1.4 --apply-geoip
+    --push 192.0.2.10 --apply-geoip
 
 # Or apply an already downloaded archive directly to a BIG-IP:
-./bin/myf5 geoip 10.1.1.4 /var/tmp/ip-geolocation-default.zip --json
+./bin/myf5 geoip 192.0.2.10 /var/tmp/ip-geolocation-default.zip --json
 ```
 
 ### 10. Outbound Corporate & Lab Proxy Support
@@ -415,8 +415,8 @@ Automate the end-to-end lifecycle of Digital Envoy GeoIP updates on **BIG-IP** a
 ./bin/myf5 --proxy socks5://proxy.corp.internal:1080 doctor
 
 # Run commands through proxy via global flag:
-./bin/myf5 --proxy socks5://10.0.0.1:1080 doctor
-./bin/myf5 --proxy http://10.0.0.1:8080 downloads families
+./bin/myf5 --proxy socks5://198.51.100.10:1080 doctor
+./bin/myf5 --proxy http://198.51.100.10:8080 downloads families
 
 # Or configure via standard environment variables:
 export ALL_PROXY="socks5://proxy.corp.internal:1080"
@@ -451,7 +451,7 @@ Within the interactive shell, run commands directly without the `myf5` prefix an
 ```text
 myf5> doctor
 myf5> downloads families
-myf5> bigip info 10.1.1.4
+myf5> bigip info 192.0.2.10
 myf5> exit
 ```
 
@@ -477,7 +477,7 @@ myf5> exit
 - **Process Table & Shell History Isolation:** Prevents credentials from appearing in `/proc/$PID/cmdline`, `ps aux`, `~/.bash_history`, `~/.zsh_history`, or host audit logs (Falco, `auditd`).
 - **Encrypted SSH Keys via `ssh-agent`:** Private keys specified with `-i` / `--identity` (or `--push-key`) never prompt for a passphrase on the command line; encrypted SSH private keys are supported via `SSH_AUTH_SOCK` (`ssh-agent`).
 - **Pre-Authentication SSH `known_hosts` Verification:** Supports `--known-hosts <path>`, `--push-known-hosts <path>`, `BIGIP_KNOWN_HOSTS`, `BIGIQ_KNOWN_HOSTS`, `F5OS_KNOWN_HOSTS`, and `MYF5_SSH_KNOWN_HOSTS`. Setting `MYF5_STRICT_HOST_KEY_CHECKING=1` (`true`/`yes` or F5OS default) enforces strict OpenSSH `known_hosts` verification before sending credentials (rejecting unknown, mismatched, and `@revoked` host keys). In default mode on BIG-IP/BIG-IQ, `~/.ssh/known_hosts` is checked if present and any key mismatch or `@revoked` marker is rejected before credentials are sent, while unknown ephemeral lab hosts are allowed if no entry matches.
-- **TLS 1.2–1.3, PQC Hybrid Suites & Custom CA Bundles:** Cloud APIs enforce `pkg/client.SecureTLSConfig` (TLS 1.2–1.3 with post-quantum hybrid `X25519MLKEM768` and 256-bit AEAD cipher suites). Appliance iControl REST clients default to `SkipTLSVerify: true` for self-signed management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is set (even when mTLS is configured). In contrast, F5OS (`myf5 f5os`) enforces strict TLS verification by default with `--tls-pin` / `--ca-cert` and explicit `--insecure` opt-in. Custom root CA bundles are loaded via `MYF5_CA_BUNDLE` or `SSL_CERT_FILE`.
+- **TLS 1.2–1.3, PQC Hybrid Suites & Custom CA Bundles:** Cloud APIs enforce `pkg/client.SecureTLSConfig` (TLS 1.2–1.3 with post-quantum hybrid `X25519MLKEM768` and 256-bit AEAD cipher suites). Appliance iControl REST clients remain backward-compatible with default self-signed BIG-IP/BIG-IQ management certificates (`SkipTLSVerify: true`) unless opt-in zero-trust TLS is configured via `--tls-pin <sha256>` (`BIGIP_TLS_PIN` / `BIGIQ_TLS_PIN`), `--ca-cert <path>` (`BIGIP_CA_CERT` / `BIGIQ_CA_CERT`), `--strict-tls`, or `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) (including `--push-tls-pin`, `--push-ca-cert`, and `--push-strict-tls` on `downloads get --push`; inherited across `--ha-peers`). In contrast, F5OS (`myf5 f5os`) enforces strict TLS verification by default with `--tls-pin` / `--ca-cert` and explicit `--insecure` opt-in. Custom root CA bundles are loaded via `MYF5_CA_BUNDLE` or `SSL_CERT_FILE`.
 - **Hierarchical Credential Resolution:**
   ```
   1. OS Environment Variables (F5_CLIENT_ID / F5_CLIENT_SECRET, IHEALTH_CLIENT_ID / IHEALTH_CLIENT_SECRET, BIGIP_PASSWORD / BIGIQ_PASSWORD / F5OS_PASSWORD)
@@ -518,7 +518,6 @@ Have a feature request, encountered unexpected behavior, or want to submit an en
 | **[MyF5 Downloads & GeoDB Guide](docs/downloads.md)** | Catalog hierarchy, automated GeoDB updates, and end-to-end download & push workflows. |
 | **[Zero-Secret Security Architecture](docs/credentials.md)** | Process isolation, credentials file permissions, SSH keys, and environment setup. |
 | **[Network, DNS & Firewall Architecture](docs/network_and_firewall.md)** | Egress firewall requirements (TCP 443), proxy routing, and F5 cloud service endpoints. |
-| **[Session Handoff Notes](HANDOFF.md)** | Recent architectural updates, HA peer detection & transport-fallback invariants, and contributor notes. |
 
 ### Reference F5 Knowledge Base Articles
 

@@ -61,8 +61,8 @@ Per F5 knowledge base articles **[K15202](https://my.f5.com/manage/s/article/K15
 
 ### Cloud & Appliance TLS Configuration
 - **Cloud APIs (`pkg/client.SecureTLSConfig`)**: Always enforce TLS 1.2–1.3 with post-quantum hybrid key exchange (`X25519MLKEM768`) and 256-bit AEAD cipher suites. Certificate verification is never disabled for cloud endpoints.
-- **Appliance iControl REST (`MYF5_STRICT_APPLIANCE_TLS`)**: Appliance iControl REST clients default to `SkipTLSVerify: true` to accommodate default self-signed BIG-IP / BIG-IQ management certificates unless `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) is set (even when mTLS `--cert` / `--cert-key` is configured). In contrast, F5OS (`myf5 f5os`) enforces strict TLS verification by default with `--tls-pin` / `--ca-cert` and explicit `--insecure` opt-in.
-- **Custom PEM Root CA Bundles (`MYF5_CA_BUNDLE` & `SSL_CERT_FILE`)**: In environments using TLS-inspecting forward proxies or private enterprise PKI for appliances, set `MYF5_CA_BUNDLE` or `SSL_CERT_FILE` to load a custom PEM root CA bundle into `SecureTLSConfig` across macOS, Linux, and Windows:
+- **Appliance iControl REST (`--tls-pin`, `--ca-cert`, `--strict-tls`, `MYF5_STRICT_APPLIANCE_TLS`)**: Appliance iControl REST clients remain backward-compatible with default self-signed BIG-IP / BIG-IQ management certificates (`SkipTLSVerify: true`) unless opt-in zero-trust TLS is enabled via `--tls-pin <sha256>` (constant-time SHA-256 leaf cert pinning; or `BIGIP_TLS_PIN` / `BIGIQ_TLS_PIN`), `--ca-cert <path>` (custom PEM CA bundle; or `BIGIP_CA_CERT` / `BIGIQ_CA_CERT`), `--strict-tls`, or `MYF5_STRICT_APPLIANCE_TLS=1` (`true`/`yes`) (including `--push-tls-pin`, `--push-ca-cert`, and `--push-strict-tls` on `downloads get --push`). When `--ha-peers` or HA peer detection is enabled, peer connections inherit the same strict TLS, custom CA, and TLS pinning settings. In contrast, F5OS (`myf5 f5os`) enforces strict TLS verification by default with `--tls-pin` / `--ca-cert` and explicit `--insecure` opt-in.
+- **Custom PEM Root CA Bundles (`--ca-cert`, `MYF5_CA_BUNDLE` & `SSL_CERT_FILE`)**: In environments using TLS-inspecting forward proxies or private enterprise PKI for appliances, pass `--ca-cert <path>` (or set `BIGIP_CA_CERT` / `BIGIQ_CA_CERT` / `F5OS_CA_CERT`), or set `MYF5_CA_BUNDLE` or `SSL_CERT_FILE` to load a custom PEM root CA bundle into `SecureTLSConfig` across macOS, Linux, and Windows:
   ```bash
   export MYF5_CA_BUNDLE="/etc/ssl/certs/corp-ca-bundle.pem"
   export MYF5_STRICT_APPLIANCE_TLS=1
@@ -95,7 +95,7 @@ In air-gapped data centers, DMZs, or secured corporate networks, direct Internet
 
 1. **CLI Flag (`--proxy <url>`)**: Highest priority; sets proxy for a single command invocation.
    ```bash
-   myf5 --proxy socks5://10.99.1.50:1080 doctor
+   myf5 --proxy socks5://198.51.100.50:1080 doctor
    myf5 --proxy http://proxy.corp.internal:8080 downloads families
    ```
 

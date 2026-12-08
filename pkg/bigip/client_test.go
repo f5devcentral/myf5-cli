@@ -1,10 +1,25 @@
 package bigip
 
 import (
+	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
+	"math/big"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +30,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"myf5-cli/pkg/client"
 )
 
 func TestCheckReady(t *testing.T) {
@@ -1239,4 +1256,360 @@ func TestAcquireAuthTokenErrors(t *testing.T) {
 	if err := c2.acquireAuthToken(context.Background()); err == nil {
 		t.Errorf("expected error for empty token, got nil")
 	}
+}
+
+type pipeTLSEnv struct {
+	Host        string
+	CACertPath  string
+	WrongCAPath string
+	LeafPinHex  string
+	WrongPinHex string
+}
+
+func defaultPipeDialer(ctx context.Context, network, addr string) (net.Conn, error) {
+	pipeSSHMu.Lock()
+	s, ok := pipeSSHServers[addr]
+	pipeSSHMu.Unlock()
+	if ok {
+		c1, c2 := newBufferedConnPair()
+		select {
+		case s.conns <- c2:
+			return c1, nil
+		case <-s.done:
+			c1.Close()
+			c2.Close()
+			return nil, net.ErrClosed
+		case <-ctx.Done():
+			c1.Close()
+			c2.Close()
+			return nil, ctx.Err()
+		}
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, network, addr)
+}
+
+func startInMemoryPipeTLSServer(t *testing.T, handler http.Handler, selfSigned bool, dnsName string) pipeTLSEnv {
+	t.Helper()
+	client.ClearGlobalProxy()
+	t.Cleanup(client.ClearGlobalProxy)
+	t.Setenv("NO_PROXY", "*")
+	for _, k := range []string{"MYF5_PROXY", "F5_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		t.Setenv(k, "")
+	}
+
+	caPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed generating CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-bigip-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caPriv.PublicKey, caPriv)
+	if err != nil {
+		t.Fatalf("failed creating CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("failed parsing CA cert: %v", err)
+	}
+
+	wrongCAPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed generating wrong CA key: %v", err)
+	}
+	wrongCADER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &wrongCAPriv.PublicKey, wrongCAPriv)
+	if err != nil {
+		t.Fatalf("failed creating wrong CA cert: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	caPath := filepath.Join(tmpDir, "ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0600); err != nil {
+		t.Fatalf("failed writing CA bundle: %v", err)
+	}
+	wrongCAPath := filepath.Join(tmpDir, "wrong-ca.pem")
+	if err := os.WriteFile(wrongCAPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: wrongCADER}), 0600); err != nil {
+		t.Fatalf("failed writing wrong CA bundle: %v", err)
+	}
+
+	srvPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed generating server key: %v", err)
+	}
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: dnsName},
+		DNSNames:     []string{dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	var srvDER []byte
+	if selfSigned {
+		srvTmpl.BasicConstraintsValid = true
+		srvDER, err = x509.CreateCertificate(rand.Reader, srvTmpl, srvTmpl, &srvPriv.PublicKey, srvPriv)
+	} else {
+		srvDER, err = x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvPriv.PublicKey, caPriv)
+	}
+	if err != nil {
+		t.Fatalf("failed creating server cert: %v", err)
+	}
+	srvKeyBytes, err := x509.MarshalECPrivateKey(srvPriv)
+	if err != nil {
+		t.Fatalf("failed marshaling server key: %v", err)
+	}
+	srvTLSCert, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: srvKeyBytes}),
+	)
+	if err != nil {
+		t.Fatalf("failed creating server TLS keypair: %v", err)
+	}
+
+	sum := sha256.Sum256(srvDER)
+	leafPinHex := hex.EncodeToString(sum[:])
+
+	tlsCfg := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{srvTLSCert},
+		NextProtos:   []string{"http/1.1"},
+	}
+
+	targetAddr := net.JoinHostPort(dnsName, "443")
+	client.SetDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != targetAddr {
+			return defaultPipeDialer(ctx, network, addr)
+		}
+		c1, c2 := newBufferedConnPair()
+		go func() {
+			tlsConn := tls.Server(c2, tlsCfg)
+			defer tlsConn.Close()
+			req, err := http.ReadRequest(bufio.NewReader(tlsConn))
+			if err != nil {
+				return
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			resp := rec.Result()
+			resp.Close = true
+			_ = resp.Write(tlsConn)
+		}()
+		return c1, nil
+	})
+	t.Cleanup(func() {
+		client.SetDialContext(defaultPipeDialer)
+	})
+
+	return pipeTLSEnv{
+		Host:        dnsName,
+		CACertPath:  caPath,
+		WrongCAPath: wrongCAPath,
+		LeafPinHex:  leafPinHex,
+		WrongPinHex: strings.Repeat("0", 64),
+	}
+}
+
+func TestNormalizeTLSPin(t *testing.T) {
+	validHex := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	colonHex := "sha256:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF"
+	dashHex := "SHA-256:01-23-45-67-89-ab-cd-ef-01-23-45-67-89-ab-cd-ef-01-23-45-67-89-ab-cd-ef-01-23-45-67-89-ab-cd-ef"
+
+	for _, raw := range []string{validHex, colonHex, dashHex, "  " + strings.ToUpper(validHex) + "  "} {
+		sum, canon, err := NormalizeTLSPin(raw)
+		if err != nil {
+			t.Fatalf("NormalizeTLSPin(%q) failed: %v", raw, err)
+		}
+		if canon != validHex {
+			t.Errorf("NormalizeTLSPin(%q) canon = %q, want %q", raw, canon, validHex)
+		}
+		if hex.EncodeToString(sum[:]) != validHex {
+			t.Errorf("NormalizeTLSPin(%q) bytes mismatch", raw)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"sha256:",
+		"abcd",
+		strings.Repeat("a", 63),
+		strings.Repeat("a", 65),
+		strings.Repeat("z", 64),
+	}
+	for _, raw := range invalid {
+		if _, _, err := NormalizeTLSPin(raw); err == nil {
+			t.Errorf("NormalizeTLSPin(%q) expected error, got nil", raw)
+		}
+	}
+}
+
+func TestNewClientWithOptions_TLSPinAndCACert(t *testing.T) {
+	var seenUA atomic.Value
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenUA.Store(r.Header.Get("User-Agent"))
+		if r.URL.Path == "/mgmt/tm/sys/ready" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"kind":"tm:sys:ready"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	t.Run("valid pin succeeds over self-signed TLS and sends 1.2.0 User-Agent", func(t *testing.T) {
+		env := startInMemoryPipeTLSServer(t, handler, true, "bigip-pin.lab")
+		t.Setenv("MYF5_STRICT_APPLIANCE_TLS", "1")
+		c, err := NewClientWithOptions(ClientOptions{
+			Host:          env.Host,
+			Username:      "admin",
+			Password:      "ValidPass123",
+			SkipTLSVerify: false,
+			TLSPinSHA256:  "sha256:" + env.LeafPinHex,
+		})
+		if err != nil {
+			t.Fatalf("NewClientWithOptions failed: %v", err)
+		}
+		defer c.Zero()
+
+		kind, err := c.CheckReadyWithKind(context.Background())
+		if err != nil {
+			t.Fatalf("CheckReadyWithKind with valid pin failed: %v", err)
+		}
+		if kind != "BIG-IP" {
+			t.Errorf("got kind %q, want BIG-IP", kind)
+		}
+		if ua, _ := seenUA.Load().(string); ua != "myf5-cli-go/1.2.0" {
+			t.Errorf("User-Agent = %q, want myf5-cli-go/1.2.0", ua)
+		}
+	})
+
+	t.Run("wrong pin fails with ErrTLSPinMismatch even when SkipTLSVerify is true", func(t *testing.T) {
+		env := startInMemoryPipeTLSServer(t, handler, true, "bigip-badpin.lab")
+		c, err := NewClientWithOptions(ClientOptions{
+			Host:          env.Host,
+			Username:      "admin",
+			Password:      "ValidPass123",
+			SkipTLSVerify: true,
+			TLSPinSHA256:  env.WrongPinHex,
+		})
+		if err != nil {
+			t.Fatalf("NewClientWithOptions failed: %v", err)
+		}
+		defer c.Zero()
+
+		_, err = c.CheckReadyWithKind(context.Background())
+		if !errors.Is(err, ErrTLSPinMismatch) {
+			t.Fatalf("expected ErrTLSPinMismatch, got %v", err)
+		}
+	})
+
+	t.Run("valid ca-cert passes and forces strict verification even if SkipTLSVerify is true", func(t *testing.T) {
+		env := startInMemoryPipeTLSServer(t, handler, false, "bigip-ca.lab")
+		c, err := NewClientWithOptions(ClientOptions{
+			Host:          env.Host,
+			Username:      "admin",
+			Password:      "ValidPass123",
+			SkipTLSVerify: true,
+			CACertPath:    env.CACertPath,
+		})
+		if err != nil {
+			t.Fatalf("NewClientWithOptions failed: %v", err)
+		}
+		defer c.Zero()
+
+		kind, err := c.CheckReadyWithKind(context.Background())
+		if err != nil {
+			t.Fatalf("CheckReadyWithKind with valid ca-cert failed: %v", err)
+		}
+		if kind != "BIG-IP" {
+			t.Errorf("got kind %q, want BIG-IP", kind)
+		}
+	})
+
+	t.Run("untrusted cert fails with wrong ca-cert, SkipTLSVerify false, or MYF5_STRICT_APPLIANCE_TLS=1", func(t *testing.T) {
+		env := startInMemoryPipeTLSServer(t, handler, true, "bigip-untrusted.lab")
+
+		// 1. Wrong CA cert
+		cWrongCA, err := NewClientWithOptions(ClientOptions{
+			Host:          env.Host,
+			Username:      "admin",
+			Password:      "ValidPass123",
+			SkipTLSVerify: true,
+			CACertPath:    env.WrongCAPath,
+		})
+		if err != nil {
+			t.Fatalf("NewClientWithOptions failed: %v", err)
+		}
+		defer cWrongCA.Zero()
+		if _, err := cWrongCA.CheckReadyWithKind(context.Background()); err == nil {
+			t.Fatal("expected error with wrong CA cert, got nil")
+		}
+
+		// 2. SkipTLSVerify: false
+		cStrict, err := NewClientWithOptions(ClientOptions{
+			Host:          env.Host,
+			Username:      "admin",
+			Password:      "ValidPass123",
+			SkipTLSVerify: false,
+		})
+		if err != nil {
+			t.Fatalf("NewClientWithOptions failed: %v", err)
+		}
+		defer cStrict.Zero()
+		if _, err := cStrict.CheckReadyWithKind(context.Background()); err == nil {
+			t.Fatal("expected error with SkipTLSVerify=false on self-signed cert, got nil")
+		}
+
+		// 3. SkipTLSVerify: true overridden by MYF5_STRICT_APPLIANCE_TLS=1
+		t.Setenv("MYF5_STRICT_APPLIANCE_TLS", "1")
+		cStrictEnv, err := NewClientWithOptions(ClientOptions{
+			Host:          env.Host,
+			Username:      "admin",
+			Password:      "ValidPass123",
+			SkipTLSVerify: true,
+		})
+		if err != nil {
+			t.Fatalf("NewClientWithOptions failed: %v", err)
+		}
+		defer cStrictEnv.Zero()
+		if _, err := cStrictEnv.CheckReadyWithKind(context.Background()); err == nil {
+			t.Fatal("expected error with MYF5_STRICT_APPLIANCE_TLS=1 on self-signed cert, got nil")
+		}
+	})
+
+	t.Run("invalid CACertPath or TLSPinSHA256 rejected on construction", func(t *testing.T) {
+		if _, err := NewClientWithOptions(ClientOptions{
+			Host:       "10.1.1.4",
+			CACertPath: filepath.Join(t.TempDir(), "missing.pem"),
+		}); err == nil {
+			t.Fatal("expected error for missing CA cert path")
+		}
+
+		badPEM := filepath.Join(t.TempDir(), "not-a-cert.pem")
+		if err := os.WriteFile(badPEM, []byte("not pem data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewClientWithOptions(ClientOptions{
+			Host:       "10.1.1.4",
+			CACertPath: badPEM,
+		}); err == nil {
+			t.Fatal("expected error for invalid PEM CA cert")
+		}
+
+		if _, err := NewClientWithOptions(ClientOptions{
+			Host:         "10.1.1.4",
+			TLSPinSHA256: "not-hex",
+		}); err == nil {
+			t.Fatal("expected error for invalid TLS pin")
+		}
+	})
 }

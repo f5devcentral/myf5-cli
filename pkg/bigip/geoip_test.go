@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -374,4 +375,92 @@ func TestApplyGeoIPIControlSuccess(t *testing.T) {
 	if err == nil {
 		t.Errorf("expected error when both fail, got nil")
 	}
+}
+
+func TestGeoIPOptions_TLSForwarding(t *testing.T) {
+	mockOutput := "--- EXTRACT_DIR ---\n/shared/tmp/geoip_123\n--- INSTALLED_GEOIP_RPMS ---\ngeoip-data-v2\n--- GEOIP_LOOKUP_TEST ---\ncountry_code = US\n--- GEOIP_COMPLETE ---\n--- SCRIPT_EXIT_CODE: 0 ---\n"
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mgmt/tm/util/bash" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]string{"commandResult": mockOutput})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	t.Run("self-signed succeeds by default, fails under StrictTLS, passes with pin", func(t *testing.T) {
+		env := startInMemoryPipeTLSServer(t, handler, true, "bigip-geoip-self.lab")
+
+		if _, err := ApplyGeoIP(context.Background(), env.Host, "/var/tmp/geoip.zip", GeoIPOptions{
+			TargetType: "BIG-IP",
+			Method:     MethodIControl,
+			Username:   "admin",
+			Password:   "ValidPass123",
+			Timeout:    5 * time.Second,
+		}, nil); err != nil {
+			t.Fatalf("default ApplyGeoIP failed: %v", err)
+		}
+
+		if _, err := ApplyGeoIP(context.Background(), env.Host, "/var/tmp/geoip.zip", GeoIPOptions{
+			TargetType: "BIG-IP",
+			Method:     MethodIControl,
+			Username:   "admin",
+			Password:   "ValidPass123",
+			StrictTLS:  true,
+			Timeout:    5 * time.Second,
+		}, nil); err == nil {
+			t.Fatal("expected StrictTLS=true to reject self-signed cert")
+		}
+
+		if _, err := ApplyGeoIP(context.Background(), env.Host, "/var/tmp/geoip.zip", GeoIPOptions{
+			TargetType:   "BIG-IP",
+			Method:       MethodIControl,
+			Username:     "admin",
+			Password:     "ValidPass123",
+			TLSPinSHA256: env.LeafPinHex,
+			Timeout:      5 * time.Second,
+		}, nil); err != nil {
+			t.Fatalf("ApplyGeoIP with valid TLSPinSHA256 failed: %v", err)
+		}
+
+		_, err := ApplyGeoIP(context.Background(), env.Host, "/var/tmp/geoip.zip", GeoIPOptions{
+			TargetType:   "BIG-IP",
+			Method:       MethodIControl,
+			Username:     "admin",
+			Password:     "ValidPass123",
+			TLSPinSHA256: env.WrongPinHex,
+			Timeout:      5 * time.Second,
+		}, nil)
+		if !errors.Is(err, ErrTLSPinMismatch) {
+			t.Fatalf("expected ErrTLSPinMismatch, got %v", err)
+		}
+	})
+
+	t.Run("CACertPath passes with valid CA and fails with wrong CA", func(t *testing.T) {
+		env := startInMemoryPipeTLSServer(t, handler, false, "bigip-geoip-ca.lab")
+
+		if _, err := ApplyGeoIP(context.Background(), env.Host, "/var/tmp/geoip.zip", GeoIPOptions{
+			TargetType: "BIG-IP",
+			Method:     MethodIControl,
+			Username:   "admin",
+			Password:   "ValidPass123",
+			StrictTLS:  true,
+			CACertPath: env.CACertPath,
+			Timeout:    5 * time.Second,
+		}, nil); err != nil {
+			t.Fatalf("ApplyGeoIP with valid CACertPath failed: %v", err)
+		}
+
+		if _, err := ApplyGeoIP(context.Background(), env.Host, "/var/tmp/geoip.zip", GeoIPOptions{
+			TargetType: "BIG-IP",
+			Method:     MethodIControl,
+			Username:   "admin",
+			Password:   "ValidPass123",
+			CACertPath: env.WrongCAPath,
+			Timeout:    5 * time.Second,
+		}, nil); err == nil {
+			t.Fatal("expected ApplyGeoIP with wrong CACertPath to fail")
+		}
+	})
 }

@@ -539,7 +539,7 @@ func (c *Client) loginLocked(ctx context.Context) ([]byte, error) {
 		}
 		req.Header.Set("Accept", MediaTypeYangJSON)
 		req.Header.Set("Content-Type", MediaTypeYangJSON)
-		req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+		req.Header.Set("User-Agent", client.DefaultUserAgent)
 		if c.hasPassword() {
 			c.setBasicAuthHeader(req)
 		}
@@ -655,7 +655,7 @@ func (c *Client) doRequest(ctx context.Context, method, relPath string, bodyByte
 		if accept != "" {
 			req.Header.Set("Accept", accept)
 		}
-		req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+		req.Header.Set("User-Agent", client.DefaultUserAgent)
 		if token != "" {
 			req.Header.Set("X-Auth-Token", token)
 		}

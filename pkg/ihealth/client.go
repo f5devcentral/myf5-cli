@@ -202,7 +202,7 @@ func (c *Client) UploadQKViewWithProgress(ctx context.Context, filePath, caseNum
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	req.Header.Set("Accept", IHealthAccept)
-	req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+	req.Header.Set("User-Agent", client.DefaultUserAgent)
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
@@ -383,7 +383,7 @@ func (c *Client) ListQKViews(ctx context.Context) ([]QKViewSummary, error) {
 
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	req.Header.Set("Accept", IHealthAccept)
-	req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+	req.Header.Set("User-Agent", client.DefaultUserAgent)
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
@@ -442,7 +442,7 @@ func (c *Client) GetQKView(ctx context.Context, id string) (*QKViewSummary, erro
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	req.Header.Set("Accept", IHealthAccept)
-	req.Header.Set("User-Agent", "myf5-cli-go/1.0.0")
+	req.Header.Set("User-Agent", client.DefaultUserAgent)
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {

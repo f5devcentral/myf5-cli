@@ -52,7 +52,15 @@ var (
 		if len(pwBytes) > 0 {
 			pw = string(pwBytes)
 		}
-		return resolveApplianceSystemInfoWithKnownHosts(ctx, host, 0, user, pw, cloneSecretBytes(pwBytes), keyPath, knownHosts, method, "auto", "", "")
+		caCert := strings.TrimSpace(os.Getenv("BIGIP_CA_CERT"))
+		if caCert == "" {
+			caCert = strings.TrimSpace(os.Getenv("BIGIQ_CA_CERT"))
+		}
+		tlsPin := strings.TrimSpace(os.Getenv("BIGIP_TLS_PIN"))
+		if tlsPin == "" {
+			tlsPin = strings.TrimSpace(os.Getenv("BIGIQ_TLS_PIN"))
+		}
+		return resolveApplianceSystemInfoWithTLS(ctx, host, 0, user, pw, cloneSecretBytes(pwBytes), keyPath, knownHosts, method, "auto", "", "", false, caCert, tlsPin)
 	}
 	wizardFetchF5OSInfo = func(ctx context.Context, host, user string, pwBytes []byte, keyPath, knownHosts, tlsPin, caCert, method string, insecure bool) (*f5os.SystemInfo, error) {
 		creds := resolveF5OSCreds(user, 0, 0, keyPath, knownHosts, caCert, tlsPin, "", "")
@@ -79,6 +87,9 @@ var (
 			Password:      pw,
 			PasswordBytes: cloneSecretBytes(pwBytes),
 			TargetType:    "BIG-IP",
+			SkipTLSVerify: true,
+			CACertPath:    strings.TrimSpace(os.Getenv("BIGIP_CA_CERT")),
+			TLSPinSHA256:  strings.TrimSpace(os.Getenv("BIGIP_TLS_PIN")),
 			Timeout:       haDetectTimeout,
 		})
 		if err != nil {

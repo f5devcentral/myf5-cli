@@ -101,6 +101,9 @@ MyF5 CDN ---> io.TeeReader ---> SHA-256 Checksum Verification
 | `--push-port <port>` | `443` (iControl) / `22` (SCP) | Appliance management port. |
 | `--push-key <key>` | *Auto-detected* | SSH private key path for SCP authentication (encrypted keys supported via `SSH_AUTH_SOCK` `ssh-agent`). |
 | `--push-known-hosts <path>` | `~/.ssh/known_hosts` | OpenSSH `known_hosts` file for host-key verification before sending credentials (`BIGIP_KNOWN_HOSTS`, `BIGIQ_KNOWN_HOSTS`, `MYF5_SSH_KNOWN_HOSTS`). |
+| `--push-ca-cert <path>` | *Optional* | PEM CA certificate bundle for pushed appliance HTTPS verification (`BIGIP_CA_CERT` / `BIGIQ_CA_CERT`). |
+| `--push-tls-pin <sha256>` | *Optional* | Exact leaf certificate SHA-256 fingerprint for constant-time pinning on pushed appliance (`BIGIP_TLS_PIN` / `BIGIQ_TLS_PIN`). |
+| `--push-strict-tls` | `false` | Enforce strict TLS verification when pushing to appliance (disables default self-signed skip; or `MYF5_STRICT_APPLIANCE_TLS=1`). |
 | `--push-cert <path>` / `--push-cert-key <path>` | *Optional* | TLS client certificate and private key for mTLS (`BIGIP_CERT` / `BIGIP_KEY`, `BIGIQ_CERT` / `BIGIQ_KEY`). |
 | `--apply-geoip` | `false` | **BIG-IP only:** Stage `.zip` to `/var/tmp`, unpack via `unzip -q -o` / `tar -xzf`, install RPMs via `/usr/local/bin/geoip_update_data -f`, and reload `tmsh load sys geoip` (per K11176). Rejected on BIG-IQ and F5OS. |
 | `--keep-extracted` | `false` | Retain extracted GeoIP staging files on the BIG-IP appliance after installation. |
@@ -112,7 +115,7 @@ MyF5 CDN ---> io.TeeReader ---> SHA-256 Checksum Verification
 myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 \
     "Base Software & ISO Releases" "BIGIP-17.1.1-0.0.6.iso" \
     -o /var/tmp/BIGIP-17.1.1.iso \
-    --push 10.1.1.4 \
+    --push 192.0.2.10 \
     --push-method icontrol \
     --push-dest /shared/images \
     --push-known-hosts ~/.ssh/known_hosts
@@ -124,7 +127,7 @@ Stage and activate the GeoIP archive automatically on a BIG-IP appliance (reject
 myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 \
     "GeoLocationUpdates" "ip-geolocation-default.zip" \
     -o /var/tmp/ip-geolocation-default.zip \
-    --push 10.1.1.4 \
+    --push 192.0.2.10 \
     --apply-geoip \
     --push-known-hosts ~/.ssh/known_hosts
 ```

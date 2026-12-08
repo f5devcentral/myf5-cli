@@ -1537,7 +1537,7 @@
             </div>
             <div class="flow-step-cmd">bigip / bigiq / f5os</div>
             <p class="flow-step-desc">
-              Run <code>ready</code>, <code>info</code>, <code>serial</code>, <code>qkview</code>, <code>push</code>, <code>pull</code>, and <code>geoip</code> with automatic REST / RESTCONF &rarr; SCP failover.
+              Run <code>ready</code>, <code>info</code>, <code>serial</code>, <code>qkview</code>, <code>push</code>, <code>pull</code>, and <code>geoip</code> with automatic REST / RESTCONF &rarr; SCP transport fallback.
             </p>
           </div>
 
@@ -1592,7 +1592,7 @@
           <h2 class="pillar-title">2. BIG-IP, BIG-IQ &amp; F5OS</h2>
         </div>
         <p class="pillar-body">
-          Direct wire-speed orchestration across BIG-IP TMOS, BIG-IQ, and F5OS (rSeries F5OS-A / VELOS F5OS-C). Supports BIG-IP/BIG-IQ token login + 5-min <code>/mgmt/shared/authn/exchange</code> refresh, F5OS RESTCONF (<code>:8888 &rarr; :443</code>) <code>X-Auth-Token</code> + strict TLS pinning (<code>--tls-pin</code> / <code>--ca-cert</code>), 2-step SHA-512 uploads, and automatic REST/RESTCONF-to-SCP failover with SSH <code>known_hosts</code> verification.
+          Direct wire-speed orchestration across BIG-IP TMOS, BIG-IQ, and F5OS (rSeries F5OS-A / VELOS F5OS-C). Supports BIG-IP/BIG-IQ token login + 5-min <code>/mgmt/shared/authn/exchange</code> refresh, opt-in BIG-IP/BIG-IQ zero-trust TLS (<code>--tls-pin</code> / <code>--ca-cert</code> / <code>--strict-tls</code>), F5OS RESTCONF (<code>:8888 &rarr; :443</code>) <code>X-Auth-Token</code> + strict TLS pinning (<code>--tls-pin</code> / <code>--ca-cert</code>), 2-step SHA-512 uploads, and automatic REST/RESTCONF-to-SCP transport fallback with SSH <code>known_hosts</code> verification.
         </p>
         <div class="pillar-tags">
           <span class="pillar-tag">pkg/bigip/failover.go</span>
@@ -1638,7 +1638,7 @@
           </button>
           <button class="workflow-tab" data-flow="dual-failover" role="tab" aria-selected="false">
             <span class="tab-step-num">Workflow 2</span>
-            <span>Dual Transfer &amp; SCP Failover</span>
+            <span>Dual Transfer &amp; SCP Transport Fallback</span>
           </button>
           <button class="workflow-tab" data-flow="qkview-wizard" role="tab" aria-selected="false">
             <span class="tab-step-num">Workflow 3</span>
@@ -1650,7 +1650,7 @@
           </button>
           <button class="workflow-tab" data-flow="f5os-transfer" role="tab" aria-selected="false">
             <span class="tab-step-num">Workflow 5</span>
-            <span>F5OS Transfer &amp; QKView (Strict TLS Pin + Failover)</span>
+            <span>F5OS Transfer &amp; QKView (Strict TLS Pin + Fallback)</span>
           </button>
         </div>
 
@@ -1739,7 +1739,7 @@
             </div>
 
             <div style="font-size: 0.75rem; color: var(--text-dim); text-align: center;">
-              Click <strong>Step</strong> or <strong>Play Flow</strong> to watch request verification, stream buffering, and network failover.
+              Click <strong>Step</strong> or <strong>Play Flow</strong> to watch request verification, stream buffering, and transport fallback.
             </div>
           </div>
 
@@ -1764,7 +1764,7 @@
           <div class="deep-dive-card">
             <div class="deep-dive-title">Active Flow Command</div>
             <div id="diveCommand" class="deep-dive-val" style="font-family: var(--font-mono); font-size: 0.8rem;">
-              myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 "Base Software &amp; ISO Releases" BIGIP-17.1.1-0.0.6.iso --push 10.1.1.4
+              myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 "Base Software &amp; ISO Releases" BIGIP-17.1.1-0.0.6.iso --push 192.0.2.10
             </div>
           </div>
           <div class="deep-dive-card">
@@ -1820,13 +1820,13 @@
             <li><strong>Strict TLS &amp; <code>X-Auth-Token</code> Auth:</strong> Verifies leaf certs via <code>--tls-pin</code> (SHA-256) or <code>--ca-cert</code> by default (explicit <code>--insecure</code> opt-in for labs) and caches session <code>X-Auth-Token</code> headers with auto-retry on 401.</li>
             <li><strong>2-Step SHA-512 Upload:</strong> Streams file through <code>sha512.New()</code>, reserves an <code>upload-id</code> via <code>POST .../f5-file-upload-meta-data:upload/start-upload</code>, then streams 64 KiB <code>multipart/form-data</code> via <code>io.Pipe</code> to <code>POST .../f5-image-upload:image/upload-image</code> with <code>file-upload-id</code>.</li>
             <li><strong>RESTCONF <code>start-download</code>:</strong> Pulls QKViews and configs via <code>POST .../f5-file-download:start-download</code> (auto-normalizing <code>diags/shared/qkview/&lt;name&gt;</code> &rarr; <code>file-path="diags/shared/"</code> for F5OS-C 1.8.2).</li>
-            <li><strong>Legacy SCP Path Normalization:</strong> On failover to SSH/SCP, automatically maps VELOS Partition image uploads to uppercase <code>IMAGES</code> and QKView pulls to lowercase <code>diags/shared/qkview/&lt;name&gt;</code>.</li>
+            <li><strong>Legacy SCP Path Normalization:</strong> On transport fallback to SSH/SCP, automatically maps VELOS Partition image uploads to uppercase <code>IMAGES</code> and QKView pulls to lowercase <code>diags/shared/qkview/&lt;name&gt;</code>.</li>
           </ul>
         </article>
 
         <!-- Native SCP Card -->
         <article class="protocol-card">
-          <span class="protocol-badge badge-scp">Failover Transport: SSH Port 22</span>
+          <span class="protocol-badge badge-scp">Fallback Transport: SSH Port 22</span>
           <h3 class="protocol-title">Native Go SCP Streaming</h3>
           <p style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 0.75rem;">
             Direct high-speed streaming implemented in pure Go (<code>golang.org/x/crypto/ssh</code>). Zero external <code>scp</code> or <code>ssh</code> binaries required.
@@ -1844,9 +1844,9 @@
       <div class="failover-engine-box">
         <div class="failover-engine-icon">⇄</div>
         <div class="failover-engine-text">
-          <h3>The Automatic Failover Engine (<code>pkg/bigip/failover.go</code> &amp; <code>pkg/f5os/transfer.go</code>)</h3>
+          <h3>The Automatic Transport Fallback Engine (<code>pkg/bigip/failover.go</code> &amp; <code>pkg/f5os/transfer.go</code>)</h3>
           <p>
-            When set to <code>--method auto</code> (the default), <code>myf5</code> intelligently selects the optimal transport for BIG-IP, BIG-IQ, or F5OS. If port 443/8888 is blocked, an HTTP 500 occurs, RESTCONF upload/download fails, or Appliance Mode / BIG-IQ <code>webd</code> blocks <code>/mgmt/tm/util/bash</code> (HTTP 403/400), the CLI seamlessly routes or fails over to native Go SCP/SSH with host-key verification—zero manual re-runs—automatically restarting the stream over the alternate protocol.
+            When set to <code>--method auto</code> (the default), <code>myf5</code> intelligently selects the optimal transport for BIG-IP, BIG-IQ, or F5OS. If port 443/8888 is blocked, an HTTP 500 occurs, RESTCONF upload/download fails, or Appliance Mode / BIG-IQ <code>webd</code> blocks <code>/mgmt/tm/util/bash</code> (HTTP 403/400), the CLI seamlessly routes or falls back to native Go SCP/SSH with host-key verification—zero manual re-runs—automatically restarting the stream over the alternate protocol.
           </p>
         </div>
       </div>
@@ -1906,14 +1906,14 @@
               <span class="cmd-category-tag">Appliance</span>
             </div>
             <p class="cmd-desc">
-              Uploads local ISO software images, hotfixes, or config archives directly to BIG-IP or BIG-IQ with automatic REST &rarr; SCP failover.
+              Uploads local ISO software images, hotfixes, or config archives directly to BIG-IP or BIG-IQ with automatic REST &rarr; SCP transport fallback.
             </p>
             <div class="cmd-snippet-box">
-              <code>myf5 push 10.1.1.4 BIGIP-17.1.1.iso</code>
-              <button class="copy-btn" title="Copy command" data-copy="myf5 push 10.1.1.4 BIGIP-17.1.1.iso">📋</button>
+              <code>myf5 push 192.0.2.10 BIGIP-17.1.1.iso</code>
+              <button class="copy-btn" title="Copy command" data-copy="myf5 push 192.0.2.10 BIGIP-17.1.1.iso">📋</button>
             </div>
           </div>
-          <div class="cmd-flags">Key flags: <code>--target auto|bigip|bigiq</code>, <code>--known-hosts &lt;path&gt;</code>, <code>--dest /shared/images</code></div>
+          <div class="cmd-flags">Key flags: <code>--target auto|bigip|bigiq</code>, <code>--tls-pin</code>, <code>--ca-cert</code>, <code>--strict-tls</code>, <code>--known-hosts &lt;path&gt;</code>, <code>--dest /shared/images</code></div>
         </div>
 
         <!-- Card: pull -->
@@ -1927,11 +1927,11 @@
               Retrieves <code>.iso</code> software images and <code>.qkview</code> diagnostic bundles (enforced by <code>ValidateApplianceDownloadPath</code>) from remote BIG-IP or BIG-IQ appliances to your workstation.
             </p>
             <div class="cmd-snippet-box">
-              <code>myf5 pull 10.1.1.4 /shared/images/BIGIP-17.1.1.iso -o .</code>
-              <button class="copy-btn" title="Copy command" data-copy="myf5 pull 10.1.1.4 /shared/images/BIGIP-17.1.1.iso -o .">📋</button>
+              <code>myf5 pull 192.0.2.10 /shared/images/BIGIP-17.1.1.iso -o .</code>
+              <button class="copy-btn" title="Copy command" data-copy="myf5 pull 192.0.2.10 /shared/images/BIGIP-17.1.1.iso -o .">📋</button>
             </div>
           </div>
-          <div class="cmd-flags">Key flags: <code>--target auto|bigip|bigiq</code>, <code>--known-hosts &lt;path&gt;</code>, <code>--method auto|icontrol|scp</code></div>
+          <div class="cmd-flags">Key flags: <code>--target auto|bigip|bigiq</code>, <code>--tls-pin</code>, <code>--ca-cert</code>, <code>--strict-tls</code>, <code>--known-hosts &lt;path&gt;</code>, <code>--method auto|icontrol|scp</code></div>
         </div>
 
         <!-- Card: bigip -->
@@ -1945,11 +1945,11 @@
               Inspects BIG-IP TMOS hardware or local QKView archives, tests REST readiness (<code>/mgmt/tm/sys/ready</code>), extracts serial numbers, triggers QKViews, and transfers files.
             </p>
             <div class="cmd-snippet-box">
-              <code>myf5 bigip info 10.1.1.4</code>
-              <button class="copy-btn" title="Copy command" data-copy="myf5 bigip info 10.1.1.4">📋</button>
+              <code>myf5 bigip info 192.0.2.10</code>
+              <button class="copy-btn" title="Copy command" data-copy="myf5 bigip info 192.0.2.10">📋</button>
             </div>
           </div>
-          <div class="cmd-flags">Subcommands: <code>ready</code>, <code>info &lt;host|file.qkview&gt;</code>, <code>serial &lt;host|file.qkview&gt;</code>, <code>qkview</code>, <code>push</code>, <code>download</code>, <code>geoip</code></div>
+          <div class="cmd-flags">Subcommands: <code>ready</code>, <code>info &lt;host|file.qkview&gt;</code>, <code>serial &lt;host|file.qkview&gt;</code>, <code>qkview</code>, <code>push</code>, <code>download</code>, <code>geoip</code> &bull; Flags: <code>--tls-pin</code>, <code>--ca-cert</code>, <code>--strict-tls</code></div>
         </div>
 
         <!-- Card: bigiq -->
@@ -1960,14 +1960,14 @@
               <span class="cmd-category-tag">Appliance</span>
             </div>
             <p class="cmd-desc">
-              Full BIG-IQ management orchestration: token auth + <code>authn/exchange</code> refresh, <code>device-info</code> discovery, direct ISO uploads, and SSH QKView failover.
+              Full BIG-IQ management orchestration: token auth + <code>authn/exchange</code> refresh, <code>device-info</code> discovery, direct ISO uploads, and SSH QKView transport fallback.
             </p>
             <div class="cmd-snippet-box">
-              <code>myf5 bigiq info 10.1.1.5</code>
-              <button class="copy-btn" title="Copy command" data-copy="myf5 bigiq info 10.1.1.5">📋</button>
+              <code>myf5 bigiq info 192.0.2.50</code>
+              <button class="copy-btn" title="Copy command" data-copy="myf5 bigiq info 192.0.2.50">📋</button>
             </div>
           </div>
-          <div class="cmd-flags">Subcommands: <code>ready</code>, <code>info &lt;host|file.qkview&gt;</code>, <code>serial &lt;host|file.qkview&gt;</code>, <code>qkview</code>, <code>push</code>, <code>download</code></div>
+          <div class="cmd-flags">Subcommands: <code>ready</code>, <code>info &lt;host|file.qkview&gt;</code>, <code>serial &lt;host|file.qkview&gt;</code>, <code>qkview</code>, <code>push</code>, <code>download</code> &bull; Flags: <code>--tls-pin</code>, <code>--ca-cert</code>, <code>--strict-tls</code></div>
         </div>
 
         <!-- Card: f5os -->
@@ -1981,8 +1981,8 @@
               Orchestrates F5OS appliances (rSeries F5OS-A, VELOS Controller &amp; Partition) over RESTCONF (<code>:8888 &rarr; :443</code>) and legacy SCP (<code>:22</code>) with strict TLS pinning and strict SSH <code>known_hosts</code> enabled by default.
             </p>
             <div class="cmd-snippet-box">
-              <code>myf5 f5os info 10.1.1.6 --tls-pin sha256:&lt;hex&gt;</code>
-              <button class="copy-btn" title="Copy command" data-copy="myf5 f5os info 10.1.1.6 --tls-pin sha256:<hex>">📋</button>
+              <code>myf5 f5os info 192.0.2.100 --tls-pin sha256:&lt;hex&gt;</code>
+              <button class="copy-btn" title="Copy command" data-copy="myf5 f5os info 192.0.2.100 --tls-pin sha256:<hex>">📋</button>
             </div>
           </div>
           <div class="cmd-flags">Subcommands: <code>ready</code>, <code>info</code>, <code>serial</code>, <code>qkview</code>, <code>push</code>, <code>pull</code>, <code>ls</code> &bull; Flags: <code>--tls-pin</code>, <code>--ca-cert</code>, <code>--known-hosts</code>, <code>--insecure</code>, <code>--json</code></div>
@@ -2053,8 +2053,8 @@
               Uploads GeoIP archive (<code>.zip</code>/<code>.tgz</code>/<code>.tar.gz</code>) to <code>/var/tmp</code> on BIG-IP, extracts RPMs to <code>/shared/tmp</code>, runs <code>geoip_update_data -f</code>, reloads GeoIP tables via <code>tmsh load sys geoip</code>, and verifies with <code>geoip_lookup</code> (BIG-IP only).
             </p>
             <div class="cmd-snippet-box">
-              <code>myf5 geoip 10.1.1.4 geoip.zip</code>
-              <button class="copy-btn" title="Copy command" data-copy="myf5 geoip 10.1.1.4 geoip.zip">📋</button>
+              <code>myf5 geoip 192.0.2.10 geoip.zip</code>
+              <button class="copy-btn" title="Copy command" data-copy="myf5 geoip 192.0.2.10 geoip.zip">📋</button>
             </div>
           </div>
           <div class="cmd-flags">Key flags: <code>--keep-extracted</code>, <code>--known-hosts &lt;path&gt;</code>, <code>--json</code></div>
@@ -2164,7 +2164,7 @@
             <div class="defense-info">
               <h4>Cloud vs. Appliance TLS 1.2+, PQC &amp; Corporate CA Trust</h4>
               <p>
-                Cloud API clients always enforce strict TLS 1.2+ verification with PQC hybrid ML-KEM (<code>X25519MLKEM768</code>), 256-bit AEAD ciphers, and corporate CA bundles (<code>MYF5_CA_BUNDLE</code> / <code>SSL_CERT_FILE</code>). <strong>BIG-IP / BIG-IQ</strong> REST clients default to <code>SkipTLSVerify: true</code> (including when using mTLS) unless <code>MYF5_STRICT_APPLIANCE_TLS=1</code> is set. In contrast, <strong>F5OS (<code>myf5 f5os</code>) enforces strict TLS by default</strong> via system CAs, <code>--ca-cert</code>, or exact SHA-256 leaf pinning (<code>--tls-pin</code>), requiring explicit <code>--insecure</code> opt-in for ephemeral labs.
+                Cloud API clients always enforce strict TLS 1.2+ verification with PQC hybrid ML-KEM (<code>X25519MLKEM768</code>), 256-bit AEAD ciphers, and corporate CA bundles (<code>MYF5_CA_BUNDLE</code> / <code>SSL_CERT_FILE</code>). <strong>BIG-IP / BIG-IQ</strong> REST clients remain backward-compatible with self-signed management certificates (<code>SkipTLSVerify: true</code>) by default unless opt-in zero-trust TLS is enabled via <code>--tls-pin</code> (<code>BIGIP_TLS_PIN</code> / <code>BIGIQ_TLS_PIN</code>), <code>--ca-cert</code> (<code>BIGIP_CA_CERT</code> / <code>BIGIQ_CA_CERT</code>), <code>--strict-tls</code>, or <code>MYF5_STRICT_APPLIANCE_TLS=1</code> (inherited across <code>--ha-peers</code>). In contrast, <strong>F5OS (<code>myf5 f5os</code>) enforces strict TLS by default</strong> via system CAs, <code>--ca-cert</code>, or exact SHA-256 leaf pinning (<code>--tls-pin</code>), requiring explicit <code>--insecure</code> opt-in for ephemeral labs.
               </p>
             </div>
           </div>
@@ -2191,15 +2191,15 @@
           </p>
 
           <div class="validator-input-area">
-            <input type="text" id="validatorInput" class="validator-input" value="myf5 push 10.1.1.4 BIGIP-17.1.1.iso --password SuperSecret123" aria-label="Command string to validate">
+            <input type="text" id="validatorInput" class="validator-input" value="myf5 push 192.0.2.10 BIGIP-17.1.1.iso --password SuperSecret123" aria-label="Command string to validate">
             
             <div class="validator-presets">
               <span style="font-size: 0.725rem; color: var(--text-dim); margin-right: 0.25rem;">Try:</span>
-              <button class="preset-btn" data-preset="myf5 push 10.1.1.4 BIGIP-17.1.1.iso --password Secret123">--password (Exit 2)</button>
+              <button class="preset-btn" data-preset="myf5 push 192.0.2.10 BIGIP-17.1.1.iso --password Secret123">--password (Exit 2)</button>
               <button class="preset-btn" data-preset="myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 &quot;Base Software &amp; ISO Releases&quot; BIGIP-17.1.1-0.0.6.iso --token abcdef">--token (Exit 2)</button>
-              <button class="preset-btn" data-preset="myf5 push 10.1.1.4 BIGIP-17.1.1.iso --pass Secret123">--pass (Exit 1)</button>
-              <button class="preset-btn" data-preset="myf5 bigiq ready 10.1.1.5 --user admin --known-hosts ~/.ssh/known_hosts">TTY / Env Auth (Safe)</button>
-              <button class="preset-btn" data-preset="myf5 f5os info 10.1.1.6 --tls-pin sha256:9f86d08 --known-hosts ~/.ssh/known_hosts">F5OS Strict TLS (Safe)</button>
+              <button class="preset-btn" data-preset="myf5 push 192.0.2.10 BIGIP-17.1.1.iso --pass Secret123">--pass (Exit 1)</button>
+              <button class="preset-btn" data-preset="myf5 bigiq ready 192.0.2.50 --user admin --known-hosts ~/.ssh/known_hosts">TTY / Env Auth (Safe)</button>
+              <button class="preset-btn" data-preset="myf5 f5os info 192.0.2.100 --tls-pin sha256:9f86d08 --known-hosts ~/.ssh/known_hosts">F5OS Strict TLS (Safe)</button>
             </div>
           </div>
 
@@ -2390,7 +2390,7 @@
       const workflows = {
         "download-push": {
           name: "Cloud Download -> Push to BIG-IP",
-          command: "myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 \"Base Software & ISO Releases\" BIGIP-17.1.1-0.0.6.iso --push 10.1.1.4",
+          command: "myf5 downloads get BIG-IP big-ip_v17.x 17.1.1 \"Base Software & ISO Releases\" BIGIP-17.1.1-0.0.6.iso --push 192.0.2.10",
           buffer: "64 KiB io.TeeReader + .part Atomic Rename",
           protocol: "HTTPS (512 KiB REST) & SSHv2 (64 KiB SCP)",
           security: "OAuth2 Bearer (myf5_scope) + 0600 / NTFS ACL Creds",
@@ -2431,10 +2431,10 @@
           ]
         },
         "dual-failover": {
-          name: "Dual Transfer & Automatic REST -> SCP Failover",
-          command: "myf5 push 10.1.1.4 Hotfix-BIGIP-17.1.1.3.0.75.5-ENG.iso --dest /var/tmp --known-hosts ~/.ssh/known_hosts",
+          name: "Dual Transfer & Automatic REST -> SCP Transport Fallback",
+          command: "myf5 push 192.0.2.10 Hotfix-BIGIP-17.1.1.3.0.75.5-ENG.iso --dest /var/tmp --known-hosts ~/.ssh/known_hosts",
           buffer: "512 KiB REST Chunks -> 64 KiB SCP Stream",
-          protocol: "Failover: HTTPS 443 -> Verified SSH/SCP 22",
+          protocol: "Transport Fallback: HTTPS 443 -> Verified SSH/SCP 22",
           security: "BIGIP_PASSWORD / BIGIQ_PASSWORD + OpenSSH known_hosts",
           destNode: "node-dest-appliance",
           steps: [
@@ -2458,8 +2458,8 @@
               fromNode: "node-engine",
               toNode: "node-dest-appliance",
               pipe: "pipe3b",
-              status: "Step 3: Trigger automatic failover to Native Go SCP with host-key verification",
-              log: "[FAILOVER] iControl REST upload failed... Automatically falling back to SCP over SSH (verified 10.1.1.4 host key against ~/.ssh/known_hosts)",
+              status: "Step 3: Trigger automatic transport fallback to Native Go SCP with host-key verification",
+              log: "[FALLBACK] iControl REST upload failed... Automatically falling back to SCP over SSH (verified 192.0.2.10 host key against ~/.ssh/known_hosts)",
               tag: "tag-failover"
             },
             {
@@ -2524,7 +2524,7 @@
         },
         "zero-secret": {
           name: "Zero-Secret CLI Rejection (Exit 2)",
-          command: "myf5 push 10.1.1.4 BIGIP-17.1.1.iso --password SuperSecret123",
+          command: "myf5 push 192.0.2.10 BIGIP-17.1.1.iso --password SuperSecret123",
           buffer: "None (Execution blocked before allocation)",
           protocol: "None (Blocked at argv check)",
           security: "Immediate Exit Code 2",
@@ -2565,8 +2565,8 @@
           ]
         },
         "f5os-transfer": {
-          name: "F5OS Transfer & QKView (Strict TLS Pin + Failover)",
-          command: "myf5 f5os push 10.1.1.6 F5OS-A-1.8.0.bundle --tls-pin sha256:9f86d08... && myf5 f5os qkview 10.1.1.6",
+          name: "F5OS Transfer & QKView (Strict TLS Pin + Fallback)",
+          command: "myf5 f5os push 192.0.2.100 F5OS-A-1.8.0.bundle --tls-pin sha256:9f86d08... && myf5 f5os qkview 192.0.2.100",
           buffer: "Streaming SHA-512 + 64 KiB io.Pipe Multipart / Legacy SCP",
           protocol: "RESTCONF HTTPS :8888 -> :443 & Legacy SCP :22",
           security: "Strict TLS (--tls-pin / --ca-cert) + X-Auth-Token + Strict known_hosts",
@@ -2585,7 +2585,7 @@
               toNode: "node-engine",
               pipe: "pipe2",
               status: "Step 2: Auto-probe RESTCONF TCP 8888 -> 443 & acquire X-Auth-Token",
-              log: "[RESTCONF] Probed 10.1.1.6:8888 -> 443; authenticated via pkg/f5os/client.go and cached X-Auth-Token session header (auto-reauth on 401; scrubbed by SecureRedirectPolicy on redirects)",
+              log: "[RESTCONF] Probed 192.0.2.100:8888 -> 443; authenticated via pkg/f5os/client.go and cached X-Auth-Token session header (auto-reauth on 401; scrubbed by SecureRedirectPolicy on redirects)",
               tag: "tag-ok"
             },
             {
@@ -2600,8 +2600,8 @@
               fromNode: "node-engine",
               toNode: "node-dest-appliance",
               pipe: "pipe3b",
-              status: "Step 4: Seamless legacy SCP failover for restricted/VELOS paths (uppercase IMAGES)",
-              log: "[FAILOVER] On RESTCONF transfer failure, pkg/f5os/transfer.go fails over to strict-known_hosts legacy SCP: VELOS image uploads -> uppercase 'IMAGES', QKView pulls -> lowercase 'diags/shared/qkview/<name>'",
+              status: "Step 4: Seamless legacy SCP transport fallback for restricted/VELOS paths (uppercase IMAGES)",
+              log: "[FALLBACK] On RESTCONF transfer failure, pkg/f5os/transfer.go falls back to strict-known_hosts legacy SCP: VELOS image uploads -> uppercase 'IMAGES', QKView pulls -> lowercase 'diags/shared/qkview/<name>'",
               tag: "tag-failover"
             },
             {
